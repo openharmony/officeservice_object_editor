@@ -13,6 +13,11 @@
  * limitations under the License.
  */
 
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <thread>
+
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
@@ -42,6 +47,53 @@ void ObjectEditorExtensionCapiOneTest::SetUpTestCase() {}
 
 void ObjectEditorExtensionCapiOneTest::TearDownTestCase() {}
 
+// ---- bug15 (FCT CONC-20261008) regression hooks ----
+// Thread-safe fake client callback. gmock objects are not safe to invoke from
+// concurrent threads, so the concurrency tests below drive this atomic-counter
+// fake instead of MockObjectEditorClientCallback.
+class Bug15FakeClientCallback : public IObjectEditorClientCallback {
+public:
+    ErrCode OnUpdate(std::unique_ptr<ObjectEditorDocument> &document) override
+    {
+        (void)document;
+        onUpdate_.fetch_add(1, std::memory_order_relaxed);
+        return ERR_OK;
+    }
+
+    ErrCode OnError(ContentEmbed_ErrorCode error) override
+    {
+        (void)error;
+        onError_.fetch_add(1, std::memory_order_relaxed);
+        return ERR_OK;
+    }
+
+    ErrCode OnStopEdit(bool dataModified) override
+    {
+        (void)dataModified;
+        onStopEdit_.fetch_add(1, std::memory_order_relaxed);
+        return ERR_OK;
+    }
+
+    ErrCode OnExtensionStopped() override
+    {
+        onExtensionStopped_.fetch_add(1, std::memory_order_relaxed);
+        return ERR_OK;
+    }
+
+    sptr<IRemoteObject> AsObject() override
+    {
+        return nullptr;
+    }
+
+    std::atomic<int> onUpdate_ { 0 };
+    std::atomic<int> onError_ { 0 };
+    std::atomic<int> onStopEdit_ { 0 };
+    std::atomic<int> onExtensionStopped_ { 0 };
+};
+
+constexpr int32_t BUG15_WRITER_ROUNDS = 20000;
+constexpr int32_t BUG15_READER_ROUNDS = 20000;
+
 void ObjectEditorExtensionCapiOneTest::SetUp()
 {
     ObjectEditorConfig &config = ObjectEditorConfig::GetInstance();
@@ -60,6 +112,7 @@ HWTEST_F(ObjectEditorExtensionCapiOneTest,
     OHContentEmbedExtensionCallbackToOnUpdate_CallbackNotRegistered, TestSize.Level1)
 {
     ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = std::make_shared<ContentEmbed_ExtensionInstance>();
     object->document = std::make_unique<ContentEmbed_Document>();
     object->document->oeDocumentInner = std::make_unique<ObjectEditorDocument>();
     object->clientCb = nullptr;
@@ -76,6 +129,7 @@ HWTEST_F(ObjectEditorExtensionCapiOneTest,
 HWTEST_F(ObjectEditorExtensionCapiOneTest, OHContentEmbedExtensionCallbackToOnUpdate_CallbackFailed, TestSize.Level1)
 {
     ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = std::make_shared<ContentEmbed_ExtensionInstance>();
     object->document = std::make_unique<ContentEmbed_Document>();
     object->document->oeDocumentInner = std::make_unique<ObjectEditorDocument>();
     sptr<MockObjectEditorClientCallback> mockCallback = sptr<MockObjectEditorClientCallback>::MakeSptr();
@@ -95,6 +149,7 @@ HWTEST_F(ObjectEditorExtensionCapiOneTest,
     OHContentEmbedExtensionCallbackToOnError_CallbackNotRegistered, TestSize.Level1)
 {
     ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = std::make_shared<ContentEmbed_ExtensionInstance>();
     object->clientCb = nullptr;
     ContentEmbed_ErrorCode ret = OH_ContentEmbed_Extension_CallbackToOnError(object, CE_ERR_OK);
     EXPECT_EQ(ret, CE_ERR_CLIENT_CALLBACK_NOT_REGISTERED);
@@ -109,6 +164,7 @@ HWTEST_F(ObjectEditorExtensionCapiOneTest,
 HWTEST_F(ObjectEditorExtensionCapiOneTest, OHContentEmbedExtensionCallbackToOnError_CallbackFailed, TestSize.Level1)
 {
     ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = std::make_shared<ContentEmbed_ExtensionInstance>();
     sptr<MockObjectEditorClientCallback> mockCallback = sptr<MockObjectEditorClientCallback>::MakeSptr();
     ON_CALL(*mockCallback, OnError(_)).WillByDefault(Return(ERR_INVALID_VALUE));
     object->clientCb = mockCallback;
@@ -126,6 +182,7 @@ HWTEST_F(ObjectEditorExtensionCapiOneTest,
     OHContentEmbedExtensionCallbackToOnEditingFinished_CallbackNotRegistered, TestSize.Level1)
 {
     ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = std::make_shared<ContentEmbed_ExtensionInstance>();
     object->clientCb = nullptr;
     ContentEmbed_ErrorCode ret = OH_ContentEmbed_Extension_CallbackToOnEditingFinished(object, false);
     EXPECT_EQ(ret, CE_ERR_CLIENT_CALLBACK_NOT_REGISTERED);
@@ -141,6 +198,7 @@ HWTEST_F(ObjectEditorExtensionCapiOneTest,
     OHContentEmbedExtensionCallbackToOnEditingFinished_CallbackFailed, TestSize.Level1)
 {
     ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = std::make_shared<ContentEmbed_ExtensionInstance>();
     sptr<MockObjectEditorClientCallback> mockCallback = sptr<MockObjectEditorClientCallback>::MakeSptr();
     ON_CALL(*mockCallback, OnStopEdit(_)).WillByDefault(Return(ERR_INVALID_VALUE));
     object->clientCb = mockCallback;
@@ -875,6 +933,7 @@ HWTEST_F(ObjectEditorExtensionCapiOneTest, OHContentEmbedExtensionGetContentEmbe
 HWTEST_F(ObjectEditorExtensionCapiOneTest, OHContentEmbedExtensionCallbackToOnUpdate_NullDocument, TestSize.Level1)
 {
     ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = std::make_shared<ContentEmbed_ExtensionInstance>();
     object->document = nullptr;
     sptr<MockObjectEditorClientCallback> mockCallback = sptr<MockObjectEditorClientCallback>::MakeSptr();
     ON_CALL(*mockCallback, OnUpdate(_)).WillByDefault(Return(ERR_OK));
@@ -922,6 +981,7 @@ HWTEST_F(ObjectEditorExtensionCapiOneTest,
 HWTEST_F(ObjectEditorExtensionCapiOneTest, OHContentEmbedExtensionCallbackToOnUpdate_Success, TestSize.Level1)
 {
     ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = std::make_shared<ContentEmbed_ExtensionInstance>();
     object->document = std::make_unique<ContentEmbed_Document>();
     object->document->oeDocumentInner = std::make_unique<ObjectEditorDocument>();
     sptr<MockObjectEditorClientCallback> mockCallback = sptr<MockObjectEditorClientCallback>::MakeSptr();
@@ -940,6 +1000,7 @@ HWTEST_F(ObjectEditorExtensionCapiOneTest, OHContentEmbedExtensionCallbackToOnUp
 HWTEST_F(ObjectEditorExtensionCapiOneTest, OHContentEmbedExtensionCallbackToOnError_Success, TestSize.Level1)
 {
     ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = std::make_shared<ContentEmbed_ExtensionInstance>();
     sptr<MockObjectEditorClientCallback> mockCallback = sptr<MockObjectEditorClientCallback>::MakeSptr();
     ON_CALL(*mockCallback, OnError(_)).WillByDefault(Return(ERR_OK));
     object->clientCb = mockCallback;
@@ -957,6 +1018,7 @@ HWTEST_F(ObjectEditorExtensionCapiOneTest,
     OHContentEmbedExtensionCallbackToOnEditingFinished_Success, TestSize.Level1)
 {
     ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = std::make_shared<ContentEmbed_ExtensionInstance>();
     sptr<MockObjectEditorClientCallback> mockCallback = sptr<MockObjectEditorClientCallback>::MakeSptr();
     ON_CALL(*mockCallback, OnStopEdit(_)).WillByDefault(Return(ERR_OK));
     object->clientCb = mockCallback;
@@ -974,6 +1036,7 @@ HWTEST_F(ObjectEditorExtensionCapiOneTest,
     OHContentEmbedExtensionCallbackToOnEditingFinished_DataNotModified, TestSize.Level1)
 {
     ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = std::make_shared<ContentEmbed_ExtensionInstance>();
     sptr<MockObjectEditorClientCallback> mockCallback = sptr<MockObjectEditorClientCallback>::MakeSptr();
     ON_CALL(*mockCallback, OnStopEdit(_)).WillByDefault(Return(ERR_OK));
     object->clientCb = mockCallback;
@@ -1268,6 +1331,138 @@ HWTEST_F(ObjectEditorExtensionCapiOneTest,
     EXPECT_EQ(ret, CE_ERR_OK);
     instance->objects.clear();
     delete instance;
+}
+
+/**
+ * @tc.name: OHContentEmbedExtensionCallbackToOnCeInstanceNull
+ * @tc.desc: Test the bug15 guard: an object whose ceInstance is null (only
+ *           possible for a corrupted handle; production objects always carry
+ *           their instance) is rejected before any field is read
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorExtensionCapiOneTest, OHContentEmbedExtensionCallbackToOnCeInstanceNull, TestSize.Level1)
+{
+    ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->document = std::make_unique<ContentEmbed_Document>();
+    object->document->oeDocumentInner = std::make_unique<ObjectEditorDocument>();
+    sptr<Bug15FakeClientCallback> fakeCallback = sptr<Bug15FakeClientCallback>::MakeSptr();
+    object->clientCb = fakeCallback;
+    EXPECT_EQ(OH_ContentEmbed_Extension_CallbackToOnUpdate(object), CE_ERR_NULL_POINTER);
+    EXPECT_EQ(OH_ContentEmbed_Extension_CallbackToOnError(object, CE_ERR_OK), CE_ERR_NULL_POINTER);
+    EXPECT_EQ(OH_ContentEmbed_Extension_CallbackToOnEditingFinished(object, false), CE_ERR_NULL_POINTER);
+    delete object;
+}
+
+/**
+ * @tc.name: OHContentEmbedExtensionCallbackToOnConcurrentLockedWriter
+ * @tc.desc: bug15 regression: a writer re-assigning object->clientCb while
+ *           holding objectsMutex runs concurrently with readers invoking the
+ *           CallbackToOn* entries; every field access must be serialized by
+ *           objectsMutex and every call must succeed (pre-fix the readers
+ *           read the sptr without the lock - the lock asymmetry data race)
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorExtensionCapiOneTest,
+    OHContentEmbedExtensionCallbackToOnConcurrentLockedWriter, TestSize.Level1)
+{
+    auto instance = std::make_shared<ContentEmbed_ExtensionInstance>();
+    ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = instance;
+    object->document = std::make_unique<ContentEmbed_Document>();
+    object->document->oeDocumentInner = std::make_unique<ObjectEditorDocument>();
+    sptr<Bug15FakeClientCallback> cb = sptr<Bug15FakeClientCallback>::MakeSptr();
+    object->clientCb = cb;
+    std::atomic<int> failures { 0 };
+    // Models the creation-side writer: clientCb writes performed while
+    // holding objectsMutex, the same lock the fixed readers acquire.
+    std::thread writer([&instance, object, &cb]() {
+        for (int32_t i = 0; i < BUG15_WRITER_ROUNDS; ++i) {
+            std::lock_guard<std::mutex> lock(instance->objectsMutex);
+            object->clientCb = cb;
+        }
+    });
+    std::thread readerUpdate([&object, &failures]() {
+        for (int32_t i = 0; i < BUG15_READER_ROUNDS; ++i) {
+            if (OH_ContentEmbed_Extension_CallbackToOnUpdate(object) != CE_ERR_OK) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+        }
+    });
+    std::thread readerError([&object, &failures]() {
+        for (int32_t i = 0; i < BUG15_READER_ROUNDS; ++i) {
+            if (OH_ContentEmbed_Extension_CallbackToOnError(object, CE_ERR_OK) != CE_ERR_OK) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+        }
+    });
+    std::thread readerFinish([&object, &failures]() {
+        for (int32_t i = 0; i < BUG15_READER_ROUNDS; ++i) {
+            if (OH_ContentEmbed_Extension_CallbackToOnEditingFinished(object, false) != CE_ERR_OK) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+        }
+    });
+    writer.join();
+    readerUpdate.join();
+    readerError.join();
+    readerFinish.join();
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_GT(cb->onUpdate_.load(), 0);
+    EXPECT_GT(cb->onError_.load(), 0);
+    EXPECT_GT(cb->onStopEdit_.load(), 0);
+    delete object;
+}
+
+/**
+ * @tc.name: OHContentEmbedExtensionCallbackToOnExtensionStoppedConcurrent
+ * @tc.desc: bug15 regression: a writer rewriting an in-map object's clientCb
+ *           under objectsMutex (and churning a second map entry) runs
+ *           concurrently with CallbackToOnExtensionStopped; the map snapshot
+ *           and the clientCb copies must come from the same critical section
+ *           and every call must succeed
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorExtensionCapiOneTest,
+    OHContentEmbedExtensionCallbackToOnExtensionStoppedConcurrent, TestSize.Level1)
+{
+    auto instance = std::make_shared<ContentEmbed_ExtensionInstance>();
+    ContentEmbed_Object *object = new ContentEmbed_Object();
+    object->ceInstance = instance;
+    sptr<Bug15FakeClientCallback> cb = sptr<Bug15FakeClientCallback>::MakeSptr();
+    object->clientCb = cb;
+    instance->objects["bug15Main"] = std::shared_ptr<ContentEmbed_Object>(object);
+    std::atomic<int> failures { 0 };
+    std::thread writer([&instance, &cb]() {
+        for (int32_t i = 0; i < BUG15_WRITER_ROUNDS; ++i) {
+            std::lock_guard<std::mutex> lock(instance->objectsMutex);
+            instance->objects["bug15Main"]->clientCb = cb;
+            // Churn a second entry to exercise insert/erase against the
+            // snapshot loop; the churn object carries its own clientCb so the
+            // reader never observes a half-populated entry.
+            auto churn = std::make_shared<ContentEmbed_Object>();
+            churn->ceInstance = instance;
+            churn->clientCb = cb;
+            instance->objects["bug15Churn"] = churn;
+            instance->objects.erase("bug15Churn");
+        }
+    });
+    std::thread reader([&instance, &failures]() {
+        for (int32_t i = 0; i < BUG15_READER_ROUNDS; ++i) {
+            if (OH_ContentEmbed_Extension_CallbackToOnExtensionStopped(instance.get()) != CE_ERR_OK) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+        }
+    });
+    writer.join();
+    reader.join();
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_GT(cb->onExtensionStopped_.load(), 0);
+    // clear() releases the map's shared_ptr and destroys the raw-new object.
+    instance->objects.clear();
 }
 
 } // namespace ObjectEditor
