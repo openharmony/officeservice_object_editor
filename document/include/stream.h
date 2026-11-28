@@ -55,16 +55,12 @@ public:
         std::lock_guard<std::recursive_mutex> lock(streamMutex_);
         return closed_;
     }
-    const std::string &Path() const
-    {
-        std::lock_guard<std::recursive_mutex> lock(streamMutex_);
-        return !path_.empty() ? path_ : (entry_ ? entry_->Name() : nullPath);
-    }
-    StreamPos Size() const
-    {
-        std::lock_guard<std::recursive_mutex> lock(streamMutex_);
-        return (!closed_ && entry_) ? entry_->Size() : 0;
-    }
+    // Defined in stream.cpp: besides streamMutex_ they also hold
+    // StorageIO::ioMutex_ while dereferencing entry_, the same lock the
+    // DirEntry writers (ExtendEntry / DirTree create+delete / Flush) hold
+    // (FCT CONC-20261008 bug2).
+    const std::string &Path() const;
+    StreamPos Size() const;
     std::streamsize Tell() const
     {
         std::lock_guard<std::recursive_mutex> lock(streamMutex_);
@@ -82,30 +78,9 @@ public:
     }
 
 public:
-    void Seek(StreamPos pos)
-    {
-        std::lock_guard<std::recursive_mutex> lock(streamMutex_);
-        if (!entry_ || closed_) {
-            return;
-        }
-
-        if (pos > entry_->Size()) {
-            state_ |= static_cast<unsigned int>(State::Eof);
-            pos_ = static_cast<std::streamsize>(entry_->Size());
-            return;
-        } else {
-            state_ &= ~static_cast<unsigned int>(State::Eof);
-        }
-
-        const auto maxStreamPos = static_cast<StreamPos>(std::numeric_limits<std::streamsize>::max());
-        if (pos > maxStreamPos) {
-            state_ |= static_cast<unsigned int>(State::Bad);
-            pos_ = std::numeric_limits<std::streamsize>::max();
-            return;
-        }
-
-        pos_ = static_cast<std::streamsize>(pos);
-    }
+    // Defined in stream.cpp: it dereferences entry_ (entry_->Size()), so it
+    // holds StorageIO::ioMutex_ in addition to streamMutex_ (bug2).
+    void Seek(StreamPos pos);
 
     int Getch();
     std::streamsize Read(Byte *data, std::streamsize maxlen);
@@ -147,6 +122,14 @@ private:
     // re-enter other public methods (Read -> Read(Tell(), ...), Getch ->
     // UpdateCache -> Read). Lock order is one-way and cycle-free:
     // Storage::mutex_ -> streamMutex_ -> StorageIO::ioMutex_.
+    // Since FCT CONC-20261008 bug2 every public method that dereferences
+    // entry_ additionally holds ioMutex_ for its whole duration: all
+    // DirEntry/entries_ mutations (ExtendEntry, DirTree create+delete, Flush)
+    // run under ioMutex_, so an unlocked entry_ read is a data race on
+    // size_/start_/name_ (a torn Size/Start pair builds the wrong block
+    // chain). ioMutex_ is recursive, so the nested io_-> calls re-enter it
+    // safely, and no code path takes streamMutex_ or Storage::mutex_ while
+    // holding ioMutex_, which keeps the order deadlock-free.
     mutable std::recursive_mutex streamMutex_;
     // Set under streamMutex_ by Close() and checked by every public method
     // before it dereferences entry_/io_, so no operation runs against a

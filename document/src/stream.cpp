@@ -78,6 +78,59 @@ void StreamImpl::Close()
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "stream closed, path: %{private}s", path_.c_str());
 }
 
+const std::string &StreamImpl::Path() const
+{
+    std::lock_guard<std::recursive_mutex> lock(streamMutex_);
+    if (!path_.empty()) {
+        return path_;
+    }
+    if (!entry_ || !io_) {
+        return nullPath;
+    }
+    // Bug2 (FCT CONC-20261008): slot reuse assigns whole DirEntry objects
+    // (name_ included) under ioMutex_; read Name() under the same lock.
+    std::lock_guard<std::recursive_mutex> ioLock(io_->ioMutex_);
+    return entry_->Name();
+}
+
+StreamPos StreamImpl::Size() const
+{
+    std::lock_guard<std::recursive_mutex> lock(streamMutex_);
+    if (closed_ || !entry_ || !io_) {
+        return 0;
+    }
+    // Bug2 (FCT CONC-20261008): size_ is written by ExtendEntry (and by slot
+    // reuse) under ioMutex_; read it under the same lock.
+    std::lock_guard<std::recursive_mutex> ioLock(io_->ioMutex_);
+    return entry_->Size();
+}
+
+void StreamImpl::Seek(StreamPos pos)
+{
+    std::lock_guard<std::recursive_mutex> lock(streamMutex_);
+    if (!entry_ || closed_ || !io_) {
+        return;
+    }
+    // Bug2 (FCT CONC-20261008): both entry_->Size() reads share the DirEntry
+    // with the ioMutex_-held writers, so hold ioMutex_ for the whole method.
+    std::lock_guard<std::recursive_mutex> ioLock(io_->ioMutex_);
+    if (pos > entry_->Size()) {
+        state_ |= static_cast<unsigned int>(State::Eof);
+        pos_ = static_cast<std::streamsize>(entry_->Size());
+        return;
+    }
+    state_ &= ~static_cast<unsigned int>(State::Eof);
+
+    const auto maxStreamPos = static_cast<StreamPos>(std::numeric_limits<std::streamsize>::max());
+    if (pos > maxStreamPos) {
+        state_ |= static_cast<unsigned int>(State::Bad);
+        pos_ = std::numeric_limits<std::streamsize>::max();
+        return;
+    }
+
+    pos_ = static_cast<std::streamsize>(pos);
+}
+
 void StreamImpl::Init()
 {
     pos_ = 0;
@@ -95,23 +148,32 @@ void StreamImpl::Init()
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "entry is null");
         return;
     }
-    cachedStart_ = entry_->Start();
-    cachedSize_ = entry_->Size();
     if (!io_) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "io is null");
         return;
     }
-    cachedUseBig_ = io_->GetHeader() && cachedSize_ >= io_->GetHeader()->Threshold();
-    if (cachedSize_ == 0) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "cachedSize is 0");
-        return;
-    }
-    if (cachedUseBig_) {
-        if (!io_->FollowBigBlockTable(cachedStart_, blocks_)) {
+    // Bug2 (FCT CONC-20261008): this construction-time snapshot of
+    // entry_->Start()/Size() must not race a concurrent ExtendEntry on the
+    // same entry (a second stream created via GetStream(reuse=false)) - all
+    // DirEntry writers hold ioMutex_, so read the fields under it. The
+    // Follow*BlockTable calls below take ioMutex_ again; the recursive mutex
+    // re-enters safely.
+    {
+        std::lock_guard<std::recursive_mutex> ioLock(io_->ioMutex_);
+        cachedStart_ = entry_->Start();
+        cachedSize_ = entry_->Size();
+        cachedUseBig_ = io_->GetHeader() && cachedSize_ >= io_->GetHeader()->Threshold();
+        if (cachedSize_ == 0) {
+            OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "cachedSize is 0");
+            return;
+        }
+        if (cachedUseBig_) {
+            if (!io_->FollowBigBlockTable(cachedStart_, blocks_)) {
+                state_ = BAD_FLAG;
+            }
+        } else if (!io_->FollowSmallBlockTable(cachedStart_, blocks_)) {
             state_ = BAD_FLAG;
         }
-    } else if (!io_->FollowSmallBlockTable(cachedStart_, blocks_)) {
-        state_ = BAD_FLAG;
     }
 }
 
@@ -305,6 +367,15 @@ int StreamImpl::Getch()
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "entry is null");
         return 0;
     }
+    if (!io_) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "io is null");
+        return -1;
+    }
+    // Bug2 (FCT CONC-20261008): entry_->Size() (below and inside
+    // UpdateCache->Read) shares the DirEntry with the ioMutex_-held writers
+    // (ExtendEntry / DirTree create+delete); hold ioMutex_ for the whole
+    // method. It is recursive, so the nested io_-> calls re-enter safely.
+    std::lock_guard<std::recursive_mutex> ioLock(io_->ioMutex_);
     if (pos_ > static_cast<std::streamsize>(entry_->Size())) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "pos exceed");
         return -1;
@@ -350,6 +421,18 @@ std::streamsize StreamImpl::Read(Byte *data, std::streamsize maxlen)
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "stream is closed");
         return 0;
     }
+    if (io_ == nullptr) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "io is null");
+        return 0;
+    }
+    // Bug2 (FCT CONC-20261008): hold ioMutex_ for the whole read so the
+    // entry_->Size()/Start() snapshot (PrepareRead/RefreshBlocks), the FAT
+    // chain walk and the block reads are consistent with each other and with
+    // the ioMutex_-held DirEntry writers (ExtendEntry, DirTree create+delete:
+    // a torn Size/Start pair builds the wrong block chain). ioMutex_ is
+    // recursive, so the nested io_-> calls (GetHeader /
+    // FollowBigBlockTable / LoadBigBlock ...) re-enter it safely.
+    std::lock_guard<std::recursive_mutex> ioLock(io_->ioMutex_);
     std::streamsize bytes = Read(Tell(), data, maxlen);
     pos_ += bytes;
     if (entry_ && pos_ >= 0 && static_cast<StreamPos>(pos_) == entry_->Size()) {
@@ -597,6 +680,18 @@ uint32_t StreamImpl::Write(const Byte *data, uint32_t maxlen)
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "stream is closed");
         return 0;
     }
+    if (io_ == nullptr) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "io is null");
+        return 0;
+    }
+    // Bug2 (FCT CONC-20261008): hold ioMutex_ for the whole write: the
+    // entry_->Size()/Start() snapshot (PrepareWrite/RefreshBlocks),
+    // ExtendEntry's mutation of the same DirEntry and the small/big dispatch
+    // decision below must form one consistent critical section against other
+    // ioMutex_-held readers/writers. ioMutex_ is recursive, so the nested
+    // io_-> calls (ExtendEntry / SaveBlock / SbBlocks ...) re-enter it
+    // safely - this also covers the unlocked SbBlocks() reference read.
+    std::lock_guard<std::recursive_mutex> ioLock(io_->ioMutex_);
     if (!PrepareWrite(data, maxlen)) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "PrepareWrite failed");
         return 0;
