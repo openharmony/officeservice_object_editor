@@ -103,6 +103,17 @@ public:
 
     static std::mutex connectionMapMutex_;
     static std::map<sptr<IRemoteObject>, sptr<ObjectEditorConnection>> connectionMap_;
+    // Bug14 (FCT CONC-20261008): serialization lock making the
+    // check-then-insert on connectionMap_ atomic. Only
+    // ConnectObjectEditorExtAbility acquires it, across
+    // CheckConnectionLimit + StartConnect + the connectionMap_ insert, so a
+    // concurrent StartObjectEditorExtension for the same extension reuses the
+    // in-flight (or just inserted) connection instead of racing a second one
+    // into the map. Lock order is one-way connectMutex_ ->
+    // connectionMapMutex_ (held briefly at the check and at the insert, never
+    // across the StartConnect binder wait); no other path acquires
+    // connectMutex_, so no cycle with the erase/stop/idle paths exists.
+    static std::mutex connectMutex_;
 
     static std::mutex extensionStopReasonMapMutex_;
     static std::map<sptr<IRemoteObject>, std::shared_ptr<ExtensionStop>> extensionStopReasonMap_;

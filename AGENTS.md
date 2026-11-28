@@ -56,6 +56,7 @@ test/                      # unittest（40 套）+ fuzztest（18 个 NDK proxy f
 | Extension 生命周期与回调 | `frameworks/kits/extension/src/object_editor_extension.cpp` → `extension_ability/src/object_editor_extension_stub.cpp` |
 | 客户端回调分发与销毁竞态 | `client/src/object_editor_client_callback.cpp`（`DispatchFlagGuard`）→ `object_editor_extension_death_recipient.cpp`（`ExtensionDeathCtx`，bug13） |
 | 空闲回收（Extension 20s / SA 600s） | `system_ability/src/object_editor_connection.cpp` → `object_editor_manager_system_ability.cpp`（`TimerThreadStopSA`） |
+| Extension 连接建立与并发复用 | `object_editor_manager_system_ability.cpp`（`ConnectObjectEditorExtAbility`，`connectMutex_`）→ `object_editor_connection.cpp`（`StartConnect/DoConnect`，bug14） |
 | 错误码 | `interfaces/kits/c/content_embed_common.h`（对外）+ `object_editor_err_code.h`（内部四族）+ `frameworks/ndk/src/object_editor_native_common.cpp`（映射表） |
 | 权限/限流/调用方校验 | `object_editor_manager_system_ability.cpp`（`CallbackEnter`）+ `utils/src/object_editor_permission_utils.cpp` |
 | DLP 拦截 | `common/src/object_editor_config.cpp`（唯一消费点，fail-closed） |
@@ -84,6 +85,7 @@ test/                      # unittest（40 套）+ fuzztest（18 个 NDK proxy f
 | 修改复合文件格式行为 | `document/src/storage.cpp`（Flush 写序）→ 对应测试套 `test/unittest/document/` |
 | 修复会话/回调竞态 | `client/src/object_editor_client_callback.cpp` → `object_editor_client.cpp`（`PrepareForDestroy`）→ `client/src/object_editor_extension_death_recipient.cpp`（死亡通知，bug13） |
 | 调整生命周期/空闲策略 | `object_editor_connection.cpp`（20s）+ `object_editor_manager_system_ability.cpp`（600s） |
+| 修复连接池并发/重复连接 | `system_ability/src/object_editor_manager_system_ability.cpp`（`ConnectObjectEditorExtAbility`，bug14） |
 | 新增 NDK C API | `interfaces/kits/c/` 头 → `frameworks/ndk/src/*_capi.cpp` → fuzzer（`test/fuzztest/frameworks/ndk/proxy/`） |
 
 **编辑任何文件前，先声明**: (1) 任务类别、(2) 已读文档（本文 + docs/knowledge 对应篇）、(3) 适用约束（项目宪法条目编号）。
@@ -110,8 +112,9 @@ test/                      # unittest（40 套）+ fuzztest（18 个 NDK proxy f
 18. **SA 代理锁纪律（FCT CONC-20261008 bug11）**：`oeSAProxy_`/`deathRecipient_` 只在 `proxyMutex_` 下访问；`GetObjectEditorProxy` 无自锁（函数头注释声明调用方必须持 `proxyMutex_`）。`LoadSystemAbilitySuccess` 先 `proxyMutex_` 发布 proxy、再 `loadMutex_` 置 `loadState_` + `notify_all`（顺序不可倒；notify 必须 all，多调用方可并发等待）。`GetIObjectEditorManager` 禁止持 `proxyMutex_` 跨 samgr 调用与 `WaitLoadStateChange`（快查块持锁即释放，等待在锁外，返回前重新持锁）。`proxyMutex_` 与 `loadMutex_` 禁止嵌套。
 19. **SA 状态监听器锁纪律（FCT CONC-20261008 bug12）**：`saStatusListener_` 只在 `listenerMutex_` 下访问（`SubscribeSystemAbility`/`UnsubscribeSystemAbility` 函数级加锁，"判空 + 赋值"必须原子）。`listenerMutex_` 禁止与 `proxyMutex_` 嵌套——`GetIObjectEditorManager` 在 `proxyMutex_` 临界区**外**调用 `SubscribeSystemAbility`（同时避免持 `proxyMutex_` 跨 samgr 订阅调用）。锁链单向：listener `mutex_`（OnRemove）→ `proxyMutex_`（SARegCleanUp，即释放）→ `listenerMutex_`（Unsubscribe），禁止任何反向获取。
 20. **Extension 死亡通知调度纪律（FCT CONC-20261008 bug13）**：`OnRemoteDied` 解引用 `proxy_` 前必须在共享 `ExtensionDeathCtx`（`ObjectEditorClient::GetOrCreateExtensionDeathCtx` 按 proxy 发放，同一 proxy 的**所有** recipient 实例共享一个 ctx——重复 StartWork 会产生多实例，per-recipient 状态会漏掉旧实例的在途回调）内完成"快照 + `dispatchCount++`"；用户回调与 IPC 锁外执行；销毁路径 `OH_ContentEmbed_DestroyExtensionProxy` 先过 `PrepareExtensionDeathCtxForDestroy`（在既有 `PrepareForDestroy` 之前，拒绝须零副作用）——`dispatchCount>0` 时**拒绝**（`CE_ERR_PARAM_INVALID`，语义对齐回调路径，禁止用等待：`onErrorFunc` 重入销毁会自死锁），否则置 `invalidated` 再 `delete proxy`。协调状态禁止只挂 `proxy->deathRecipient` 字段（`StopWork` 成功后清空它）；`extensionDeathCtxMutex_ → ctx->mutex` 是唯一允许嵌套方向，与其余 client 锁（`proxyMutex_`/`listenerMutex_`/`callbackMutex_`）禁止嵌套。
+21. **SA 连接池 check-then-insert 原子性（FCT CONC-20261008 bug14）**：`ConnectObjectEditorExtAbility` 的"`CheckConnectionLimit` 查表 → `StartConnect` → `connectionMap_` 插入"复合操作必须在**同一把 `connectMutex_` 临界区**内完成（锁序单向 `connectMutex_ → connectionMapMutex_`，后者只在 check/insert 两处短暂持有）；并发 `StartObjectEditorExtension` 对同一 extension 的第二个请求因此命中第一个连接并复用。禁止恢复"check 解锁后、插入前无锁"的窗口——双连接互相覆盖 map 条目，被覆盖连接的孤儿 `timerThread_` 在 20s 空闲后会对真实 extension 误断连。`connectionMapMutex_` **禁止跨 `StartConnect`/`DoConnect` 的 binder 等待持有**（`OnAbilityDisconnectDone` 先同步回调后 notify，持 map 锁等待会级联阻塞 erase/stop/idle 全部路径）；`StopObjectEditorExtension` 持 map 锁调 `StopConnect()` 属既有现状，禁止扩大该模式到新代码。
 
-**反模式**: 改 IDL 期望重新生成 stub（IDL 无人消费）· 按命令枚举推断 SA 行为（部分命令无 case 或空实现）· 在 `callbackMutex_` 锁内调用户回调 · detach 线程捕获 this · 绕过 `PrepareForDestroy` 强删分发中的 proxy · 把 OEID 当文件头 CLSID 读 · 后缀字符串直接拼 SQL · 客户端回调内做同步反向 IPC · `OnRemoteDied` 无 `ExtensionDeathCtx` 协调直接解引用 `proxy_` · 用等待代替拒绝处理在途死亡回调（重入销毁自死锁）。
+**反模式**: 改 IDL 期望重新生成 stub（IDL 无人消费）· 按命令枚举推断 SA 行为（部分命令无 case 或空实现）· 在 `callbackMutex_` 锁内调用户回调 · detach 线程捕获 this · 绕过 `PrepareForDestroy` 强删分发中的 proxy · 把 OEID 当文件头 CLSID 读 · 后缀字符串直接拼 SQL · 客户端回调内做同步反向 IPC · `OnRemoteDied` 无 `ExtensionDeathCtx` 协调直接解引用 `proxy_` · 用等待代替拒绝处理在途死亡回调（重入销毁自死锁）· `CheckConnectionLimit` 查表与 `connectionMap_` 插入之间不持 `connectMutex_`（check-then-insert 必须原子）· 持 `connectionMapMutex_` 跨 `StartConnect`/`DoConnect` binder 等待（级联阻塞 erase/stop/idle）。
 
 ## 编译与测试
 
