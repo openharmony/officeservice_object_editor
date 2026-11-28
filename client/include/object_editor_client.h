@@ -20,6 +20,7 @@
 #include <string>
 #include <unordered_map>
 #include <mutex>
+#include <memory>
 #include "single_instance.h"
 #include "system_ability_status_change_stub.h"
 #include "system_ability_load_callback_stub.h"
@@ -30,6 +31,8 @@
 
 namespace OHOS {
 namespace ObjectEditor {
+struct ExtensionDeathCtx;
+
 class ObjectEditorLoadCallback : public SystemAbilityLoadCallbackStub {
 public:
     ObjectEditorLoadCallback() = default;
@@ -87,6 +90,22 @@ public:
     // Called by DestroyExtensionProxy to eliminate race between
     // IsDispatching() check and proxy deletion.
     bool PrepareForDestroy(struct ContentEmbed_ExtensionProxy *proxy);
+
+    // Extension death context registry (bug13, FCT CONC-20261008): maps the
+    // proxy struct to the shared dispatch-coordination context used by every
+    // ObjectEditorExtensionDeathRecipient registered for it. GetOrCreate is
+    // called by StartWork's RegisterExtensionDeathRecipient before
+    // AddDeathRecipient, so the entry exists even if StopWork later cleared
+    // proxy->deathRecipient or a re-registration replaced the recipient.
+    std::shared_ptr<ExtensionDeathCtx> GetOrCreateExtensionDeathCtx(struct ContentEmbed_ExtensionProxy *proxy);
+
+    // Atomically check the ctx dispatch count and invalidate the ctx under
+    // extensionDeathCtxMutex_ + ctx->mutex. Returns false if an OnRemoteDied
+    // dispatch is in flight (cannot destroy now - mirrors the
+    // dispatch-rejection semantics of PrepareForDestroy on the callback
+    // path), true if safe to destroy (ctx invalidated, registry entry
+    // erased). Proxies that never registered a death recipient are safe.
+    bool PrepareExtensionDeathCtxForDestroy(struct ContentEmbed_ExtensionProxy *proxy);
 
     // Acquire a scoped lock on the callback mutex. Returned unique_lock
     // holds the lock until it goes out of scope (RAII). Used by
@@ -149,6 +168,14 @@ private:
     std::mutex callbackMutex_;
     std::unordered_map<struct ContentEmbed_ExtensionProxy *,
         sptr<ObjectEditorClientCallback>> callbackRegistry_;
+    // Guards extensionDeathCtxRegistry_ (bug13): leaf mutex, never nested
+    // with proxyMutex_/listenerMutex_/callbackMutex_; the only allowed
+    // nesting is extensionDeathCtxMutex_ -> ctx->mutex inside
+    // PrepareExtensionDeathCtxForDestroy, never reversed (OnRemoteDied takes
+    // ctx->mutex only).
+    std::mutex extensionDeathCtxMutex_;
+    std::unordered_map<struct ContentEmbed_ExtensionProxy *,
+        std::shared_ptr<ExtensionDeathCtx>> extensionDeathCtxRegistry_;
 };
 } // namespace ObjectEditor
 } // namespace OHOS

@@ -26,6 +26,7 @@
 #include "iobject_editor_extension.h"
 #include "object_editor_package.h"
 #include "object_editor_common.h"
+#include "object_editor_extension_death_recipient.h"
 #include "hisysevent.h"
 
 namespace OHOS {
@@ -823,6 +824,45 @@ void ObjectEditorClient::RegisterCallback(struct ContentEmbed_ExtensionProxy *pr
 {
     std::lock_guard<std::mutex> lock(callbackMutex_);
     callbackRegistry_[proxy] = callback;
+}
+
+std::shared_ptr<ExtensionDeathCtx> ObjectEditorClient::GetOrCreateExtensionDeathCtx(
+    struct ContentEmbed_ExtensionProxy *proxy)
+{
+    std::lock_guard<std::mutex> lock(extensionDeathCtxMutex_);
+    auto &ctx = extensionDeathCtxRegistry_[proxy];
+    if (ctx == nullptr) {
+        ctx = std::make_shared<ExtensionDeathCtx>();
+    }
+    return ctx;
+}
+
+bool ObjectEditorClient::PrepareExtensionDeathCtxForDestroy(struct ContentEmbed_ExtensionProxy *proxy)
+{
+    std::lock_guard<std::mutex> lock(extensionDeathCtxMutex_);
+    auto it = extensionDeathCtxRegistry_.find(proxy);
+    if (it == extensionDeathCtxRegistry_.end()) {
+        // no death recipient ever registered for this proxy, safe to destroy
+        return true;
+    }
+    if (it->second == nullptr) {
+        extensionDeathCtxRegistry_.erase(it);
+        return true;
+    }
+    {
+        // One-way nesting (bug13): extensionDeathCtxMutex_ -> ctx->mutex.
+        // OnRemoteDied takes only ctx->mutex, so no reverse order exists.
+        std::lock_guard<std::mutex> ctxLock(it->second->mutex);
+        if (it->second->dispatchCount > 0) {
+            // a death dispatch is running with a live proxy snapshot,
+            // cannot destroy now (mirrors PrepareForDestroy's rejection)
+            return false;
+        }
+        it->second->invalidated = true;
+    }
+    extensionDeathCtxRegistry_.erase(it);
+    // safe to destroy
+    return true;
 }
 
 void ObjectEditorClient::SARegCleanUp()
