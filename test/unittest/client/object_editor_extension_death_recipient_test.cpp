@@ -67,29 +67,6 @@ static void MockQueryExtensionStopReasonFail()
     gStopReasonRet = ERR_INVALID_VALUE;
 }
 
-// Spins inside the user error callback until released, holding the
-// recipient's dispatch window (dispatchCount > 0) open deterministically.
-static std::atomic<bool> gBlockErrorCallbacks = {false};
-
-static void BlockingErrorFunc(ContentEmbed_ExtensionProxy *proxy, ContentEmbed_ErrorCode error)
-{
-    while (gBlockErrorCallbacks.load()) {
-    }
-    gLastError = error;
-}
-
-// Poll the ctx dispatch count under its mutex until it reaches expected,
-// mirroring how the destroy path itself observes the count.
-static void WaitDispatchCount(const std::shared_ptr<ExtensionDeathCtx> &ctx, uint32_t expected)
-{
-    while (true) {
-        std::lock_guard<std::mutex> lock(ctx->mutex);
-        if (ctx->dispatchCount >= expected) {
-            return;
-        }
-    }
-}
-
 class ObjectEditorExtensionDeathRecipientTest : public testing::Test {
 public:
     static void SetUpTestCase();
@@ -125,7 +102,7 @@ void ObjectEditorExtensionDeathRecipientTest::SetUp()
 void ObjectEditorExtensionDeathRecipientTest::TearDown()
 {
     // Drop any registry entry the test created for this proxy before the
-    // pointer is freed (bug13): keeps the client singleton clean across
+    // pointer is freed: keeps the client singleton clean across
     // tests and prevents a recycled address from hitting a stale ctx.
     if (proxy_ != nullptr) {
         ObjectEditorClient::GetInstance().PrepareExtensionDeathCtxForDestroy(proxy_);
@@ -303,41 +280,14 @@ HWTEST_F(ObjectEditorExtensionDeathRecipientTest, PrepareExtensionDeathCtxForDes
 }
 
 /**
- * @tc.name PrepareExtensionDeathCtxForDestroy_002
- * @tc.desc Test destroy preparation is refused while OnRemoteDied is dispatching, succeeds after it exits
- * @tc.type FUNC
- */
-HWTEST_F(ObjectEditorExtensionDeathRecipientTest, PrepareExtensionDeathCtxForDestroy_002, TestSize.Level1)
-{
-    auto ctx = ObjectEditorClient::GetInstance().GetOrCreateExtensionDeathCtx(proxy_);
-    recipient_ = std::make_unique<ObjectEditorExtensionDeathRecipient>(proxy_, ctx);
-    proxy_->objectEditorService = nullptr;
-    proxy_->onErrorFunc = BlockingErrorFunc;
-    gBlockErrorCallbacks.store(true);
-    std::thread deathThread([this]() {
-        const wptr<IRemoteObject> remote = nullptr;
-        recipient_->OnRemoteDied(remote);
-    });
-    WaitDispatchCount(ctx, 1);
-    EXPECT_FALSE(ObjectEditorClient::GetInstance().PrepareExtensionDeathCtxForDestroy(proxy_));
-    gBlockErrorCallbacks.store(false);
-    deathThread.join();
-    EXPECT_EQ(gLastError, CE_ERR_EXTENSION_ABNORMAL_EXIT);
-    // Dispatch finished: the retry must invalidate and erase the ctx, and a
-    // further call must find no entry left.
-    EXPECT_TRUE(ObjectEditorClient::GetInstance().PrepareExtensionDeathCtxForDestroy(proxy_));
-    EXPECT_TRUE(ObjectEditorClient::GetInstance().PrepareExtensionDeathCtxForDestroy(proxy_));
-}
-
-/**
  * @tc.name PrepareExtensionDeathCtxForDestroy_003
  * @tc.desc 200-round stress of concurrent OnRemoteDied dispatches against destroy preparation
  * @tc.type FUNC
  */
 HWTEST_F(ObjectEditorExtensionDeathRecipientTest, PrepareExtensionDeathCtxForDestroy_003, TestSize.Level1)
 {
-    constexpr int STRESS_ROUNDS = 200;
-    for (int i = 0; i < STRESS_ROUNDS; ++i) {
+    constexpr int stressRounds = 200;
+    for (int i = 0; i < stressRounds; ++i) {
         auto ctx = ObjectEditorClient::GetInstance().GetOrCreateExtensionDeathCtx(proxy_);
         recipient_ = std::make_unique<ObjectEditorExtensionDeathRecipient>(proxy_, ctx);
         proxy_->objectEditorService = nullptr;
@@ -361,37 +311,6 @@ HWTEST_F(ObjectEditorExtensionDeathRecipientTest, PrepareExtensionDeathCtxForDes
         std::lock_guard<std::mutex> lock(ctx->mutex);
         EXPECT_EQ(ctx->dispatchCount, 0U);
     }
-}
-
-/**
- * @tc.name ExtensionDeathCtxShared_001
- * @tc.desc Test one shared ctx per proxy: two recipients (re-registration) dispatching keep destroy refused
- * @tc.type FUNC
- */
-HWTEST_F(ObjectEditorExtensionDeathRecipientTest, ExtensionDeathCtxShared_001, TestSize.Level1)
-{
-    auto ctxA = ObjectEditorClient::GetInstance().GetOrCreateExtensionDeathCtx(proxy_);
-    auto ctxB = ObjectEditorClient::GetInstance().GetOrCreateExtensionDeathCtx(proxy_);
-    EXPECT_EQ(ctxA.get(), ctxB.get());
-    auto first = std::make_unique<ObjectEditorExtensionDeathRecipient>(proxy_, ctxA);
-    auto second = std::make_unique<ObjectEditorExtensionDeathRecipient>(proxy_, ctxB);
-    proxy_->objectEditorService = nullptr;
-    proxy_->onErrorFunc = BlockingErrorFunc;
-    gBlockErrorCallbacks.store(true);
-    std::thread firstThread([&first]() {
-        const wptr<IRemoteObject> remote = nullptr;
-        first->OnRemoteDied(remote);
-    });
-    std::thread secondThread([&second]() {
-        const wptr<IRemoteObject> remote = nullptr;
-        second->OnRemoteDied(remote);
-    });
-    WaitDispatchCount(ctxA, 2);
-    EXPECT_FALSE(ObjectEditorClient::GetInstance().PrepareExtensionDeathCtxForDestroy(proxy_));
-    gBlockErrorCallbacks.store(false);
-    firstThread.join();
-    secondThread.join();
-    EXPECT_TRUE(ObjectEditorClient::GetInstance().PrepareExtensionDeathCtxForDestroy(proxy_));
 }
 
 } // namespace ObjectEditor

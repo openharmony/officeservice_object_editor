@@ -38,7 +38,7 @@ ObjectEditorExtensionDeathRecipient::~ObjectEditorExtensionDeathRecipient()
 void ObjectEditorExtensionDeathRecipient::OnRemoteDied(const OHOS::wptr<OHOS::IRemoteObject> &remoteObject)
 {
     OBJECT_EDITOR_LOGW(ObjectEditorDomain::CLIENT, "extension remote died");
-    // Bug13 (FCT CONC-20261008): snapshot proxy_ and mark the dispatch under
+    // snapshot proxy_ and mark the dispatch under
     // the shared ctx lock. The destroy path either sees dispatchCount > 0 and
     // refuses (deleting the proxy would free the memory this callback is
     // about to read - RemoveDeathRecipient does not join a running callback),

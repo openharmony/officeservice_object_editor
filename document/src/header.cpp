@@ -245,10 +245,10 @@ void Header::Debug()
         oss << "0x" << std::hex << std::setw(HEX_WIDTH) << std::setfill('0') << std::nouppercase << v;
         return oss.str();
     };
-    auto sectorOrNone = [&](uint32_t v) {
+    auto sectorOrNone = [&fmtHex8, ENDOFCHAIN](uint32_t v) {
         return v == ENDOFCHAIN ? std::string("[NONE]") : fmtHex8(v);
     };
-    auto indexOrNoneDec = [&](uint32_t v) {
+    auto indexOrNoneDec = [ENDOFCHAIN](uint32_t v) {
         return v == ENDOFCHAIN ? std::string("[NONE]") : std::to_string(v);
     };
     constexpr uint32_t PRINT_WIDTH = 16;

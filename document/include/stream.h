@@ -47,8 +47,7 @@ public:
     // Close() returns no operation can be running or start touching entry_/io_,
     // and later calls fail fast. Storage::DeleteEntry / ~Storage call Close()
     // before destroying this object or the DirEntry, so a shared Stream*
-    // (GetStream reuse=true) can never race destruction or a dangling entry
-    // (FCT CONC-20261008 bug1).
+    // (GetStream reuse=true) can never race destruction or a dangling entry.
     void Close();
     bool IsClosed() const
     {
@@ -57,8 +56,7 @@ public:
     }
     // Defined in stream.cpp: besides streamMutex_ they also hold
     // StorageIO::ioMutex_ while dereferencing entry_, the same lock the
-    // DirEntry writers (ExtendEntry / DirTree create+delete / Flush) hold
-    // (FCT CONC-20261008 bug2).
+    // DirEntry writers (ExtendEntry / DirTree create+delete / Flush) hold.
     const std::string &Path() const;
     StreamPos Size() const;
     std::streamsize Tell() const
@@ -79,7 +77,7 @@ public:
 
 public:
     // Defined in stream.cpp: it dereferences entry_ (entry_->Size()), so it
-    // holds StorageIO::ioMutex_ in addition to streamMutex_ (bug2).
+    // holds StorageIO::ioMutex_ in addition to streamMutex_.
     void Seek(StreamPos pos);
 
     int Getch();
@@ -122,7 +120,7 @@ private:
     // re-enter other public methods (Read -> Read(Tell(), ...), Getch ->
     // UpdateCache -> Read). Lock order is one-way and cycle-free:
     // Storage::mutex_ -> streamMutex_ -> StorageIO::ioMutex_.
-    // Since FCT CONC-20261008 bug2 every public method that dereferences
+    // Since every public method that dereferences
     // entry_ additionally holds ioMutex_ for its whole duration: all
     // DirEntry/entries_ mutations (ExtendEntry, DirTree create+delete, Flush)
     // run under ioMutex_, so an unlocked entry_ read is a data race on

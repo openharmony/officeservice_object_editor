@@ -91,7 +91,7 @@ public:
     // IsDispatching() check and proxy deletion.
     bool PrepareForDestroy(struct ContentEmbed_ExtensionProxy *proxy);
 
-    // Extension death context registry (bug13, FCT CONC-20261008): maps the
+    // Extension death context registry: maps the
     // proxy struct to the shared dispatch-coordination context used by every
     // ObjectEditorExtensionDeathRecipient registered for it. GetOrCreate is
     // called by StartWork's RegisterExtensionDeathRecipient before
@@ -161,14 +161,14 @@ private:
     std::condition_variable loadCond_;
     std::mutex loadMutex_;
     bool loadState_ = false;
-    // Guards saStatusListener_ (bug12, CONC-20261008): every access runs under
+    // Guards saStatusListener_: every access runs under
     // listenerMutex_, which must never be nested with proxyMutex_.
     std::mutex listenerMutex_;
     sptr<ISystemAbilityStatusChange> saStatusListener_ = nullptr;
     std::mutex callbackMutex_;
     std::unordered_map<struct ContentEmbed_ExtensionProxy *,
         sptr<ObjectEditorClientCallback>> callbackRegistry_;
-    // Guards extensionDeathCtxRegistry_ (bug13): leaf mutex, never nested
+    // Guards extensionDeathCtxRegistry_: leaf mutex, never nested
     // with proxyMutex_/listenerMutex_/callbackMutex_; the only allowed
     // nesting is extensionDeathCtxMutex_ -> ctx->mutex inside
     // PrepareExtensionDeathCtxForDestroy, never reversed (OnRemoteDied takes

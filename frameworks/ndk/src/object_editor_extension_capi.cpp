@@ -27,6 +27,42 @@
 
 // LCOV_EXCL_START
 using namespace OHOS::ObjectEditor;
+namespace {
+ContentEmbed_ErrorCode PinCallbackSnapshot(ContentEmbed_ObjectHandle object,
+    const std::shared_ptr<ContentEmbed_ExtensionInstance> &ceInstance,
+    OHOS::sptr<IObjectEditorClientCallback> &clientCb, ContentEmbed_Document *&ceDocument,
+    std::shared_ptr<ContentEmbed_Object> &objectRef)
+{
+    clientCb = nullptr;
+    ceDocument = nullptr;
+    objectRef = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(ceInstance->objectsMutex);
+        for (auto &entry : ceInstance->objects) {
+            if (entry.second.get() == object) {
+                objectRef = entry.second;
+                clientCb = object->clientCb;
+                ceDocument = object->document.get();
+                break;
+            }
+        }
+    }
+    if (objectRef == nullptr) {
+        OBJECT_EDITOR_LOGW(ObjectEditorDomain::CLIENT,
+            "object handle is stale: not found in objects map, already closed or never published");
+        return CE_ERR_PARAM_INVALID;
+    }
+    if (clientCb == nullptr) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "clientCb is null");
+        return CE_ERR_CLIENT_CALLBACK_NOT_REGISTERED;
+    }
+    if (ceDocument == nullptr) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "document is null");
+        return CE_ERR_NULL_POINTER;
+    }
+    return CE_ERR_OK;
+}
+}
 
 #ifdef __cplusplus
 extern "C" {
@@ -371,13 +407,10 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Extension_CallbackToOnUpdate(ContentEmbed
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "object is null");
         return CE_ERR_PARAM_INVALID;
     }
-    // Bug15 (FCT CONC-20261008): clientCb is an OHOS::sptr and document a
-    // std::unique_ptr, and the creation path writes both while objectsMutex
-    // is held. Reading them here without the same lock is a data race on the
-    // sptr's internal pointer/refcount pair (torn read -> UAF or leak).
-    // Snapshot both fields under the instance mutex, then invoke the callback
-    // outside it: OnUpdate is a binder call that may re-enter the extension
-    // and acquire objectsMutex, so holding the lock across it would deadlock.
+    if (object->clientCb == nullptr) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "clientCb is null");
+        return CE_ERR_CLIENT_CALLBACK_NOT_REGISTERED;
+    }
     auto ceInstance = object->ceInstance;
     if (ceInstance == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "ceInstance is null");
@@ -385,18 +418,10 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Extension_CallbackToOnUpdate(ContentEmbed
     }
     OHOS::sptr<IObjectEditorClientCallback> clientCb = nullptr;
     ContentEmbed_Document *ceDocument = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(ceInstance->objectsMutex);
-        clientCb = object->clientCb;
-        ceDocument = object->document.get();
-    }
-    if (clientCb == nullptr) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "clientCb is null");
-        return CE_ERR_CLIENT_CALLBACK_NOT_REGISTERED;
-    }
-    if (ceDocument == nullptr) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "document is null");
-        return CE_ERR_NULL_POINTER;
+    std::shared_ptr<ContentEmbed_Object> objectRef = nullptr;
+    ContentEmbed_ErrorCode ret = PinCallbackSnapshot(object, ceInstance, clientCb, ceDocument, objectRef);
+    if (ret != CE_ERR_OK) {
+        return ret;
     }
     auto errCode = clientCb->OnUpdate(ceDocument->oeDocumentInner);
     if (errCode != OHOS::ERR_OK) {
@@ -418,7 +443,11 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Extension_CallbackToOnError(ContentEmbed_
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "object is null");
         return CE_ERR_PARAM_INVALID;
     }
-    // Bug15 (FCT CONC-20261008): snapshot clientCb under the instance mutex
+    if (object->clientCb == nullptr) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "clientCb is null");
+        return CE_ERR_CLIENT_CALLBACK_NOT_REGISTERED;
+    }
+    // snapshot clientCb under the instance mutex
     // so the read is symmetric with the objectsMutex-held writes; invoke the
     // binder callback outside the lock to survive re-entry into the extension.
     auto ceInstance = object->ceInstance;
@@ -455,7 +484,11 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Extension_CallbackToOnEditingFinished(Con
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "object is null");
         return CE_ERR_PARAM_INVALID;
     }
-    // Bug15 (FCT CONC-20261008): snapshot clientCb under the instance mutex
+    if (object->clientCb == nullptr) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "clientCb is null");
+        return CE_ERR_CLIENT_CALLBACK_NOT_REGISTERED;
+    }
+    // snapshot clientCb under the instance mutex
     // so the read is symmetric with the objectsMutex-held writes; invoke the
     // binder callback outside the lock to survive re-entry into the extension.
     auto ceInstance = object->ceInstance;
@@ -495,7 +528,7 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Extension_CallbackToOnExtensionStopped(
     }
     // Copy shared_ptrs under the lock so IPC callbacks can be invoked outside
     // without risking deadlock if the callback re-enters and acquires objectsMutex.
-    // Bug15 (FCT CONC-20261008): clientCb is copied inside the same critical
+    // clientCb is copied inside the same critical
     // section too - reading it after the unlock is a data race against
     // objectsMutex-held writes to the same sptr field.
     std::vector<std::pair<std::string, OHOS::sptr<IObjectEditorClientCallback>>> callbacksSnapshot;
@@ -515,7 +548,7 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Extension_CallbackToOnExtensionStopped(
         }
         auto errCode = clientCb->OnExtensionStopped();
         if (errCode != OHOS::ERR_OK) {
-            OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK,
+            OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT,
                 "object %{private}s OnExtensionStopped failed: %{public}d", objectId.c_str(), errCode);
             return CE_ERR_CLIENT_CALLBACK_FAILED;
         }

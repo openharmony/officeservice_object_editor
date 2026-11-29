@@ -133,7 +133,7 @@ ContentEmbed_ErrorCode RegisterExtensionDeathRecipient(ContentEmbed_ExtensionPro
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "Service pointer is null");
         return CE_ERR_PARAM_INVALID;
     }
-    // Bug13 (FCT CONC-20261008): all recipients created for this proxy share
+    // all recipients created for this proxy share
     // one ctx registered in ObjectEditorClient, so DestroyExtensionProxy can
     // still coordinate with an in-flight OnRemoteDied after StopWork cleared
     // proxy->deathRecipient or a re-registration replaced the recipient. A
@@ -501,14 +501,14 @@ ContentEmbed_ErrorCode OH_ContentEmbed_DestroyExtensionProxy(ContentEmbed_Extens
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "proxy is null");
         return CE_ERR_PARAM_INVALID;
     }
-    // Bug13 (FCT CONC-20261008): refuse the destroy while an extension death
+    // refuse the destroy while an extension death
     // callback is in flight and invalidate the shared ctx so later dispatches
     // bail out before touching the proxy. RemoveDeathRecipient below does not
     // join an already-running OnRemoteDied, so without this check the callback
     // would deref the memory freed by delete below. Checked before
     // PrepareForDestroy because a rejection must leave no side effects.
     if (!ObjectEditorClient::GetInstance().PrepareExtensionDeathCtxForDestroy(proxy)) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "extension death callback in flight, cannot destroy now");
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT, "extension death callback in flight, cannot destroy now");
         return CE_ERR_PARAM_INVALID;
     }
     // Atomically check callback's IsDispatching() and clear proxy_ under

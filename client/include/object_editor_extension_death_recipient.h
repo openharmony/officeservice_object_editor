@@ -25,8 +25,8 @@ namespace OHOS {
 namespace ObjectEditor {
 
 // Shared per-proxy dispatch coordination state for the extension death
-// notification path (FCT CONC-20261008 bug13): every recipient ever
-// registered for one ContentEmbed_ExtensionProxy shares the same ctx (handed
+// notification path: every recipient ever registered for one
+// ContentEmbed_ExtensionProxy shares the same ctx (handed
 // out by ObjectEditorClient::GetOrCreateExtensionDeathCtx), so
 // OH_ContentEmbed_DestroyExtensionProxy can atomically refuse the destroy
 // while any OnRemoteDied dispatch is in flight and mark the ctx invalidated
@@ -51,7 +51,7 @@ class ObjectEditorExtensionDeathRecipient : public IRemoteObject::DeathRecipient
 public:
     // Test/compat constructor: creates a PRIVATE ctx that the destroy path
     // cannot see. Production code must use the two-argument constructor with
-    // the shared ctx from GetOrCreateExtensionDeathCtx (see bug13).
+    // the shared ctx from GetOrCreateExtensionDeathCtx.
     explicit ObjectEditorExtensionDeathRecipient(struct ContentEmbed_ExtensionProxy *proxy);
     // ctx must be the one handed out by
     // ObjectEditorClient::GetOrCreateExtensionDeathCtx for this proxy so all

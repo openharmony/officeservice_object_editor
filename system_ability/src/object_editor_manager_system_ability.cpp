@@ -941,8 +941,7 @@ bool ObjectEditorManagerSystemAbility::ConnectObjectEditorExtAbility(
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::SA, "client bundle name is empty");
         return false;
     }
-    // Bug14 (FCT CONC-20261008): hold connectMutex_ across
-    // CheckConnectionLimit + StartConnect + the connectionMap_ insert so the
+    // hold connectMutex_ across CheckConnectionLimit + StartConnect + the connectionMap_ insert so the
     // check-then-insert is atomic. Two concurrent StartObjectEditorExtension
     // IPCs for the same extension used to interleave here: both checks missed
     // the map, both created an ObjectEditorConnection, and the second insert
