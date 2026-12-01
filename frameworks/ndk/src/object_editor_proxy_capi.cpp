@@ -552,7 +552,13 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Proxy_RegisterOnUpdateFunc(ContentEmbed_E
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "onUpdateFunc is null");
         return CE_ERR_PARAM_INVALID;
     }
-    proxy->onUpdateFunc = onUpdateFunc;
+    {
+        // The dispatch-side readers (ObjectEditorClientCallback::OnUpdate etc.)
+        // hold this lock; an unlocked write here is a data race on a function
+        // pointer that dispatch calls directly.
+        auto lock = ObjectEditorClient::GetInstance().AcquireCallbackLock();
+        proxy->onUpdateFunc = onUpdateFunc;
+    }
     return CE_ERR_OK;
 }
 
@@ -572,7 +578,12 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Proxy_RegisterOnErrorFunc(ContentEmbed_Ex
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "onErrorFunc is null");
         return CE_ERR_PARAM_INVALID;
     }
-    proxy->onErrorFunc = onErrorFunc;
+    {
+        // Locked write: dispatch readers and ObjectEditorExtensionDeathRecipient
+        // both read this field under the same lock.
+        auto lock = ObjectEditorClient::GetInstance().AcquireCallbackLock();
+        proxy->onErrorFunc = onErrorFunc;
+    }
     return CE_ERR_OK;
 }
 
@@ -592,7 +603,11 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Proxy_RegisterOnEditingFinishedFunc(Conte
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "onEditingFinishedFunc is null");
         return CE_ERR_PARAM_INVALID;
     }
-    proxy->onEditingFinishedFunc = onEditingFinishedFunc;
+    {
+        // Locked write, symmetric with the dispatch-side read under callbackMutex_.
+        auto lock = ObjectEditorClient::GetInstance().AcquireCallbackLock();
+        proxy->onEditingFinishedFunc = onEditingFinishedFunc;
+    }
     return CE_ERR_OK;
 }
 
@@ -612,7 +627,11 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Proxy_RegisterOnExtensionStoppedFunc(Cont
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "onExtensionStoppedFunc is null");
         return CE_ERR_PARAM_INVALID;
     }
-    proxy->onExtensionStoppedFunc = onExtensionStoppedFunc;
+    {
+        // Locked write, symmetric with the dispatch-side read under callbackMutex_.
+        auto lock = ObjectEditorClient::GetInstance().AcquireCallbackLock();
+        proxy->onExtensionStoppedFunc = onExtensionStoppedFunc;
+    }
     return CE_ERR_OK;
 }
 
@@ -627,8 +646,15 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Proxy_StartWork(ContentEmbed_ExtensionPro
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "proxy is null");
         return CE_ERR_PARAM_INVALID;
     }
-    if (proxy->onUpdateFunc == nullptr || proxy->onErrorFunc == nullptr ||
-        proxy->onEditingFinishedFunc == nullptr || proxy->onExtensionStoppedFunc == nullptr) {
+    bool callbacksRegistered = false;
+    {
+        // Read under the same lock the Register APIs now write under;
+        // an unlocked read would keep the data race alive on this side.
+        auto lock = ObjectEditorClient::GetInstance().AcquireCallbackLock();
+        callbacksRegistered = proxy->onUpdateFunc != nullptr && proxy->onErrorFunc != nullptr &&
+            proxy->onEditingFinishedFunc != nullptr && proxy->onExtensionStoppedFunc != nullptr;
+    }
+    if (!callbacksRegistered) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "callback is null");
         return CE_ERR_CLIENT_CALLBACK_NOT_REGISTERED;
     }

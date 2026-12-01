@@ -453,16 +453,10 @@ void ObjectEditorDocument::TraverseDirectory(const std::shared_ptr<Storage> &sto
         return;
     }
 
-    std::string savedPath;
-    storage->Path(savedPath);
     std::vector<const DirEntry *> entries;
-    if (!storage->EnterDirectory(path)) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "enter directory failed, path: %{private}s", path.c_str());
+    if (!storage->ListEntriesAt(path, entries)) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "list entries failed, path: %{private}s", path.c_str());
         return;
-    }
-    storage->ListEntries(entries);
-    if (!savedPath.empty()) {
-        (void)storage->EnterDirectory(savedPath);
     }
 
     for (const DirEntry *e : entries) {
@@ -560,7 +554,7 @@ bool ObjectEditorDocument::CopyStreamData(Storage *src, Storage *dst, const std:
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "src is null or dst is null");
         return false;
     }
-    Stream *dstStream = dst->GetStream(path, true);
+    std::shared_ptr<Stream> dstStream = dst->GetStream(path, true);
     if (!dstStream) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "dst stream is null, path: %{private}s", path.c_str());
         return false;
@@ -569,7 +563,7 @@ bool ObjectEditorDocument::CopyStreamData(Storage *src, Storage *dst, const std:
         OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "size is 0, skip copy");
         return true;
     }
-    Stream *srcStream = src->GetStream(path, false);
+    std::shared_ptr<Stream> srcStream = src->GetStream(path, false);
     if (!srcStream) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "src stream is null, path: %{private}s", path.c_str());
         return false;
@@ -621,18 +615,10 @@ bool ObjectEditorDocument::CopyAllStreamRecursivelyImpl(Storage *src, Storage *d
         OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "visit count is max, stop copy");
         return false;
     }
-    std::string savedPath;
-    src->Path(savedPath);
     std::vector<const DirEntry *> entries;
-    if (!src->EnterDirectory(path)) {
-        if (!savedPath.empty()) {
-            (void)src->EnterDirectory(savedPath);
-        }
+    if (!src->ListEntriesAt(path, entries)) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "list entries failed, path: %{private}s", path.c_str());
         return false;
-    }
-    src->ListEntries(entries);
-    if (!savedPath.empty()) {
-        (void)src->EnterDirectory(savedPath);
     }
     for (const DirEntry *entry : entries) {
         if (!entry) {

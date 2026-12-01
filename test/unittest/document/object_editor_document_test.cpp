@@ -149,19 +149,23 @@ uint64_t MockComputeLiveDataSizeSmall(const std::shared_ptr<Storage> &)
 
 std::unique_ptr<Stream> g_stream;
 static std::unique_ptr<StorageIO> g_mockIo[2];
-static std::unique_ptr<Stream> g_mockStream[2];
+static std::shared_ptr<Stream> g_mockStream[2];
 static int g_mockStreamIdx = 0;
 
-Stream *MockGetStream()
+std::shared_ptr<Stream> MockGetStream()
 {
     int idx = g_mockStreamIdx++ % 2;
     g_mockStream[idx].reset();
     std::string hmid = "00000000000000000000000000000000";
     g_mockIo[idx] = std::make_unique<StorageIO>(hmid);
     auto impl = std::make_unique<StreamImpl>(g_mockIo[idx].get(), "/test/file");
-    g_mockStream[idx] = std::make_unique<Stream>(impl.get());
+    auto stream = std::make_unique<Stream>(impl.get());
     impl.release();
-    return g_mockStream[idx].get();
+    // Adopt through a unique_ptr exactly like production Storage::GetStream:
+    // the shared control block keeps default_delete<Stream>, the already
+    // friended deleter for Stream's private destructor.
+    g_mockStream[idx] = std::move(stream);
+    return g_mockStream[idx];
 }
 
 /**
@@ -577,6 +581,32 @@ HWTEST_F(ObjectEditorDocumentTest, ComputeLiveDataSize_002, TestSize.Level1)
     document_->storage_ = std::make_shared<Storage>(path.c_str());
     auto res = document_->ComputeLiveDataSize(document_->storage_);
     EXPECT_EQ(res, 0);
+}
+
+/**
+ * @tc.name ComputeLiveDataSize_003
+ * @tc.desc Traversal must walk a multi-directory storage through
+ *          ListEntriesAt without disturbing the shared current_ cursor
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorDocumentTest, ComputeLiveDataSize_003, TestSize.Level1)
+{
+    const std::string hmid = "00000000000000000000000000000000";
+    document_->storage_ = std::make_shared<Storage>(hmid);
+    auto storage = document_->storage_;
+    ASSERT_NE(storage->GetStorage("/dirA", true), nullptr);
+    ASSERT_NE(storage->GetStorage("/dirA/sub", true), nullptr);
+    ASSERT_NE(storage->GetStream("/dirA/fileA", true), nullptr);
+    ASSERT_NE(storage->GetStorage("/dirB", true), nullptr);
+    ASSERT_TRUE(storage->EnterDirectory("/dirB"));
+    // The traversal runs while the cursor is parked on /dirB; empty streams
+    // contribute 0 bytes, so the total must be 0.
+    auto res = document_->ComputeLiveDataSize(storage);
+    EXPECT_EQ(res, 0);
+    // ...and the cursor must still be parked on /dirB afterwards.
+    std::string cur;
+    storage->Path(cur);
+    EXPECT_EQ(cur, "/dirB");
 }
 
 /**

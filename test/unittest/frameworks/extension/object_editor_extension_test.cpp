@@ -20,6 +20,8 @@
 #include <mutex>
 #include <thread>
 #include "ability_handler.h"
+#include "content_embed_common.h"
+#include "content_embed_extension.h"
 #include "hilog_object_editor.h"
 #include "ipc_skeleton.h"
 #include "native_object_editor_types.h"
@@ -105,6 +107,81 @@ void ResetEvents()
 pid_t MockGetCallingUid()
 {
     return TEST_OESA_UID;
+}
+
+// Test callbacks for: the object-level Register C APIs
+// race the extension-side readers. These callbacks only touch atomics so the
+// register/write thread and the reader thread can interleave freely.
+std::atomic<int32_t> g_testCapabilityCalls = {0};
+std::atomic<int32_t> g_testSnapshotCalls = {0};
+std::atomic<int32_t> g_testDoEditCalls = {0};
+
+void TestFullCapabilityFunc(ContentEmbed_ObjectHandle object, uint32_t *bitmask)
+{
+    (void)object;
+    if (bitmask != nullptr) {
+        *bitmask = CE_CAPABILITY_SUPPORT_SNAPSHOT | CE_CAPABILITY_SUPPORT_DO_EDIT;
+    }
+    g_testCapabilityCalls.fetch_add(1, std::memory_order_relaxed);
+}
+
+void TestSnapshotFunc(ContentEmbed_ObjectHandle object)
+{
+    (void)object;
+    g_testSnapshotCalls.fetch_add(1, std::memory_order_relaxed);
+}
+
+void TestDoEditFunc(ContentEmbed_ObjectHandle object)
+{
+    (void)object;
+    g_testDoEditCalls.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Test callbacks: same race family on the other
+// four object-level fields.
+std::atomic<int32_t> g_testEditStatusCalls = {0};
+std::atomic<int32_t> g_testWriteCalls = {0};
+
+void TestEditStatusFunc(ContentEmbed_ObjectHandle object, bool *isEditing, bool *isModified)
+{
+    (void)object;
+    if (isEditing != nullptr) {
+        *isEditing = true;
+    }
+    if (isModified != nullptr) {
+        *isModified = false;
+    }
+    g_testEditStatusCalls.fetch_add(1, std::memory_order_relaxed);
+}
+
+void TestWriteToDataStreamFunc(ContentEmbed_ObjectHandle object)
+{
+    (void)object;
+    g_testWriteCalls.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Slot handing the freshly published object from the attach callback (which
+// runs outside objectsMutex in CreateObject) to the registerer thread: the
+// shared_ptr pin keeps the registerer's handle valid even if the create
+// rolls back and erases the map entry.
+std::mutex g_testSlotMutex;
+std::shared_ptr<ContentEmbed_Object> g_testObjectSlot = nullptr;
+
+void TestAttachPinsObject(ContentEmbed_ExtensionInstanceHandle instance, ContentEmbed_ObjectHandle object)
+{
+    (void)object;
+    std::shared_ptr<ContentEmbed_Object> pinned;
+    {
+        std::lock_guard<std::mutex> mapLock(instance->objectsMutex);
+        for (auto &entry : instance->objects) {
+            if (entry.second.get() == object) {
+                pinned = entry.second;
+                break;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_testSlotMutex);
+    g_testObjectSlot = pinned;
 }
 
 void SetupInstance(ObjectEditorExtensionTest &test)
@@ -525,6 +602,375 @@ HWTEST_F(ObjectEditorExtensionTest, CreateObject_005, TestSize.Level1)
         EXPECT_GE(iter->second, entry.second);
     }
     EXPECT_LE(g_detachCount, g_attachCount);
+}
+
+/**
+ * @tc.name GetCapability_ConcurrentRegister_001
+ * @tc.desc RegisterOnGetCapabilityFunc (locked write) racing GetCapability
+ *          (locked snapshot + outside call) must not lose a dispatch or
+ *          observe a torn callback pointer.
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorExtensionTest, GetCapability_ConcurrentRegister_001, TestSize.Level1)
+{
+    ResetEvents();
+    SetupInstance(*this);
+    Stub stub;
+    stub.set(ADDR(&IPCSkeleton::GetCallingUid), MockGetCallingUid);
+    const std::string documentId = "Test_capability_register_doc";
+    sptr<IObjectEditorClientCallback> clientCb = nullptr;
+    ASSERT_EQ(extension_->CreateObject(MakeDocument(documentId), clientCb, TEST_CALLER_TOKEN_ID),
+        ObjectorEditorExtensionErrCode::EXTENSION_OK);
+    std::shared_ptr<ContentEmbed_Object> object = extension_->ceInstance_->objects[documentId];
+    ASSERT_NE(object, nullptr);
+    g_testCapabilityCalls.store(0);
+    // Pre-register so the field never holds null during the race: with the
+    // locked write/snapshot pairing every reader must observe the callback
+    // and succeed (an unlocked write could yield a torn/NULL read -> the
+    // pre-fix code returned CALLBACK_NULL or crashed).
+    ASSERT_EQ(OH_ContentEmbed_Extension_RegisterOnGetCapabilityFunc(object.get(), TestFullCapabilityFunc),
+        CE_ERR_OK);
+    constexpr int32_t rounds = 200;
+    std::atomic<int32_t> okCount = {0};
+    std::thread registerer([&object]() {
+        for (int32_t i = 0; i < rounds; ++i) {
+            OH_ContentEmbed_Extension_RegisterOnGetCapabilityFunc(object.get(), TestFullCapabilityFunc);
+        }
+    });
+    std::thread caller([this, &documentId, &okCount]() {
+        uint32_t bitmask = 0;
+        for (int32_t i = 0; i < rounds; ++i) {
+            if (extension_->GetCapability(documentId, &bitmask) ==
+                ObjectorEditorExtensionErrCode::EXTENSION_OK) {
+                okCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    registerer.join();
+    caller.join();
+    EXPECT_EQ(okCount.load(), rounds);
+    EXPECT_EQ(g_testCapabilityCalls.load(), rounds);
+}
+
+/**
+ * @tc.name GetSnapshot_ConcurrentRegisterCapability_001
+ * @tc.desc RegisterOnGetCapabilityFunc racing GetSnapshot's capability
+ *          snapshot+call: every dispatch must see the callback (Test)
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorExtensionTest, GetSnapshot_ConcurrentRegisterCapability_001, TestSize.Level1)
+{
+    ResetEvents();
+    SetupInstance(*this);
+    Stub stub;
+    stub.set(ADDR(&IPCSkeleton::GetCallingUid), MockGetCallingUid);
+    const std::string documentId = "Test_snapshot_register_doc";
+    sptr<IObjectEditorClientCallback> clientCb = nullptr;
+    ASSERT_EQ(extension_->CreateObject(MakeDocument(documentId), clientCb, TEST_CALLER_TOKEN_ID),
+        ObjectorEditorExtensionErrCode::EXTENSION_OK);
+    std::shared_ptr<ContentEmbed_Object> object = extension_->ceInstance_->objects[documentId];
+    ASSERT_NE(object, nullptr);
+    ASSERT_EQ(OH_ContentEmbed_Extension_RegisterOnGetSnapshotFunc(object.get(), TestSnapshotFunc), CE_ERR_OK);
+    ASSERT_EQ(OH_ContentEmbed_Extension_RegisterOnGetCapabilityFunc(object.get(), TestFullCapabilityFunc),
+        CE_ERR_OK);
+    g_testCapabilityCalls.store(0);
+    g_testSnapshotCalls.store(0);
+    constexpr int32_t rounds = 200;
+    std::atomic<int32_t> okCount = {0};
+    std::thread registerer([&object]() {
+        for (int32_t i = 0; i < rounds; ++i) {
+            OH_ContentEmbed_Extension_RegisterOnGetCapabilityFunc(object.get(), TestFullCapabilityFunc);
+        }
+    });
+    std::thread caller([this, &documentId, &okCount]() {
+        for (int32_t i = 0; i < rounds; ++i) {
+            if (extension_->GetSnapshot(documentId) == ObjectorEditorExtensionErrCode::EXTENSION_OK) {
+                okCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    registerer.join();
+    caller.join();
+    EXPECT_EQ(okCount.load(), rounds);
+    EXPECT_EQ(g_testSnapshotCalls.load(), rounds);
+    EXPECT_EQ(g_testCapabilityCalls.load(), rounds);
+}
+
+/**
+ * @tc.name DoEdit_ConcurrentRegisterCapability_001
+ * @tc.desc RegisterOnGetCapabilityFunc racing DoEdit's capability
+ *          snapshot+call: every dispatch must see the callback (Test)
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorExtensionTest, DoEdit_ConcurrentRegisterCapability_001, TestSize.Level1)
+{
+    ResetEvents();
+    SetupInstance(*this);
+    Stub stub;
+    stub.set(ADDR(&IPCSkeleton::GetCallingUid), MockGetCallingUid);
+    const std::string documentId = "Test_doedit_register_doc";
+    sptr<IObjectEditorClientCallback> clientCb = nullptr;
+    ASSERT_EQ(extension_->CreateObject(MakeDocument(documentId), clientCb, TEST_CALLER_TOKEN_ID),
+        ObjectorEditorExtensionErrCode::EXTENSION_OK);
+    std::shared_ptr<ContentEmbed_Object> object = extension_->ceInstance_->objects[documentId];
+    ASSERT_NE(object, nullptr);
+    ASSERT_EQ(OH_ContentEmbed_Extension_RegisterOnDoEditFunc(object.get(), TestDoEditFunc), CE_ERR_OK);
+    ASSERT_EQ(OH_ContentEmbed_Extension_RegisterOnGetCapabilityFunc(object.get(), TestFullCapabilityFunc),
+        CE_ERR_OK);
+    g_testCapabilityCalls.store(0);
+    g_testDoEditCalls.store(0);
+    constexpr int32_t rounds = 200;
+    std::atomic<int32_t> okCount = {0};
+    std::thread registerer([&object]() {
+        for (int32_t i = 0; i < rounds; ++i) {
+            OH_ContentEmbed_Extension_RegisterOnGetCapabilityFunc(object.get(), TestFullCapabilityFunc);
+        }
+    });
+    std::thread caller([this, &documentId, &okCount]() {
+        for (int32_t i = 0; i < rounds; ++i) {
+            if (extension_->DoEdit(documentId) == ObjectorEditorExtensionErrCode::EXTENSION_OK) {
+                okCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    registerer.join();
+    caller.join();
+    EXPECT_EQ(okCount.load(), rounds);
+    EXPECT_EQ(g_testDoEditCalls.load(), rounds);
+    EXPECT_EQ(g_testCapabilityCalls.load(), rounds);
+}
+
+/**
+ * @tc.name GetSnapshot_ConcurrentRegisterSnapshotFunc_001
+ * @tc.desc RegisterOnGetSnapshotFunc (locked write) racing GetSnapshot's
+ *          snapshot+call must not lose a dispatch or tear the pointer (Test)
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorExtensionTest, GetSnapshot_ConcurrentRegisterSnapshotFunc_001, TestSize.Level1)
+{
+    ResetEvents();
+    SetupInstance(*this);
+    Stub stub;
+    stub.set(ADDR(&IPCSkeleton::GetCallingUid), MockGetCallingUid);
+    const std::string documentId = "Test_snapshot_register_doc";
+    sptr<IObjectEditorClientCallback> clientCb = nullptr;
+    ASSERT_EQ(extension_->CreateObject(MakeDocument(documentId), clientCb, TEST_CALLER_TOKEN_ID),
+        ObjectorEditorExtensionErrCode::EXTENSION_OK);
+    std::shared_ptr<ContentEmbed_Object> object = extension_->ceInstance_->objects[documentId];
+    ASSERT_NE(object, nullptr);
+    ASSERT_EQ(OH_ContentEmbed_Extension_RegisterOnGetSnapshotFunc(object.get(), TestSnapshotFunc), CE_ERR_OK);
+    ASSERT_EQ(OH_ContentEmbed_Extension_RegisterOnGetCapabilityFunc(object.get(), TestFullCapabilityFunc),
+        CE_ERR_OK);
+    g_testSnapshotCalls.store(0);
+    constexpr int32_t rounds = 200;
+    std::atomic<int32_t> okCount = {0};
+    std::thread registerer([&object]() {
+        for (int32_t i = 0; i < rounds; ++i) {
+            OH_ContentEmbed_Extension_RegisterOnGetSnapshotFunc(object.get(), TestSnapshotFunc);
+        }
+    });
+    std::thread caller([this, &documentId, &okCount]() {
+        for (int32_t i = 0; i < rounds; ++i) {
+            if (extension_->GetSnapshot(documentId) == ObjectorEditorExtensionErrCode::EXTENSION_OK) {
+                okCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    registerer.join();
+    caller.join();
+    EXPECT_EQ(okCount.load(), rounds);
+    EXPECT_EQ(g_testSnapshotCalls.load(), rounds);
+}
+
+/**
+ * @tc.name DoEdit_ConcurrentRegisterDoEditFunc_001
+ * @tc.desc RegisterOnDoEditFunc (locked write) racing DoEdit's snapshot+call
+ *          must not lose a dispatch or tear the pointer (Test)
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorExtensionTest, DoEdit_ConcurrentRegisterDoEditFunc_001, TestSize.Level1)
+{
+    ResetEvents();
+    SetupInstance(*this);
+    Stub stub;
+    stub.set(ADDR(&IPCSkeleton::GetCallingUid), MockGetCallingUid);
+    const std::string documentId = "Test_doedit_register_doc";
+    sptr<IObjectEditorClientCallback> clientCb = nullptr;
+    ASSERT_EQ(extension_->CreateObject(MakeDocument(documentId), clientCb, TEST_CALLER_TOKEN_ID),
+        ObjectorEditorExtensionErrCode::EXTENSION_OK);
+    std::shared_ptr<ContentEmbed_Object> object = extension_->ceInstance_->objects[documentId];
+    ASSERT_NE(object, nullptr);
+    ASSERT_EQ(OH_ContentEmbed_Extension_RegisterOnDoEditFunc(object.get(), TestDoEditFunc), CE_ERR_OK);
+    ASSERT_EQ(OH_ContentEmbed_Extension_RegisterOnGetCapabilityFunc(object.get(), TestFullCapabilityFunc),
+        CE_ERR_OK);
+    g_testDoEditCalls.store(0);
+    constexpr int32_t rounds = 200;
+    std::atomic<int32_t> okCount = {0};
+    std::thread registerer([&object]() {
+        for (int32_t i = 0; i < rounds; ++i) {
+            OH_ContentEmbed_Extension_RegisterOnDoEditFunc(object.get(), TestDoEditFunc);
+        }
+    });
+    std::thread caller([this, &documentId, &okCount]() {
+        for (int32_t i = 0; i < rounds; ++i) {
+            if (extension_->DoEdit(documentId) == ObjectorEditorExtensionErrCode::EXTENSION_OK) {
+                okCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    registerer.join();
+    caller.join();
+    EXPECT_EQ(okCount.load(), rounds);
+    EXPECT_EQ(g_testDoEditCalls.load(), rounds);
+}
+
+/**
+ * @tc.name GetEditStatus_ConcurrentRegister_001
+ * @tc.desc RegisterOnGetEditStatusFunc (locked write) racing GetEditStatus's
+ *          snapshot+call must not lose a dispatch or tear the pointer (Test)
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorExtensionTest, GetEditStatus_ConcurrentRegister_001, TestSize.Level1)
+{
+    ResetEvents();
+    SetupInstance(*this);
+    Stub stub;
+    stub.set(ADDR(&IPCSkeleton::GetCallingUid), MockGetCallingUid);
+    const std::string documentId = "Test_editstatus_register_doc";
+    sptr<IObjectEditorClientCallback> clientCb = nullptr;
+    ASSERT_EQ(extension_->CreateObject(MakeDocument(documentId), clientCb, TEST_CALLER_TOKEN_ID),
+        ObjectorEditorExtensionErrCode::EXTENSION_OK);
+    std::shared_ptr<ContentEmbed_Object> object = extension_->ceInstance_->objects[documentId];
+    ASSERT_NE(object, nullptr);
+    g_testEditStatusCalls.store(0);
+    ASSERT_EQ(OH_ContentEmbed_Extension_RegisterOnGetEditStatusFunc(object.get(), TestEditStatusFunc), CE_ERR_OK);
+    constexpr int32_t rounds = 200;
+    std::atomic<int32_t> okCount = {0};
+    std::thread registerer([&object]() {
+        for (int32_t i = 0; i < rounds; ++i) {
+            OH_ContentEmbed_Extension_RegisterOnGetEditStatusFunc(object.get(), TestEditStatusFunc);
+        }
+    });
+    std::thread caller([this, &documentId, &okCount]() {
+        bool isEditing = false;
+        bool isModified = false;
+        for (int32_t i = 0; i < rounds; ++i) {
+            if (extension_->GetEditStatus(documentId, &isEditing, &isModified) ==
+                ObjectorEditorExtensionErrCode::EXTENSION_OK) {
+                okCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    registerer.join();
+    caller.join();
+    EXPECT_EQ(okCount.load(), rounds);
+    EXPECT_EQ(g_testEditStatusCalls.load(), rounds);
+}
+
+/**
+ * @tc.name GetExtensionEditStatus_ConcurrentRegister_001
+ * @tc.desc RegisterOnGetEditStatusFunc racing the map-wide snapshot in
+ *          GetExtensionEditStatus: every dispatch must see the callback (Test)
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorExtensionTest, GetExtensionEditStatus_ConcurrentRegister_001, TestSize.Level1)
+{
+    ResetEvents();
+    SetupInstance(*this);
+    Stub stub;
+    stub.set(ADDR(&IPCSkeleton::GetCallingUid), MockGetCallingUid);
+    const std::string documentId = "Test_ext_editstatus_doc";
+    sptr<IObjectEditorClientCallback> clientCb = nullptr;
+    ASSERT_EQ(extension_->CreateObject(MakeDocument(documentId), clientCb, TEST_CALLER_TOKEN_ID),
+        ObjectorEditorExtensionErrCode::EXTENSION_OK);
+    std::shared_ptr<ContentEmbed_Object> object = extension_->ceInstance_->objects[documentId];
+    ASSERT_NE(object, nullptr);
+    g_testEditStatusCalls.store(0);
+    ASSERT_EQ(OH_ContentEmbed_Extension_RegisterOnGetEditStatusFunc(object.get(), TestEditStatusFunc), CE_ERR_OK);
+    constexpr int32_t rounds = 200;
+    std::atomic<int32_t> okCount = {0};
+    std::thread registerer([&object]() {
+        for (int32_t i = 0; i < rounds; ++i) {
+            OH_ContentEmbed_Extension_RegisterOnGetEditStatusFunc(object.get(), TestEditStatusFunc);
+        }
+    });
+    std::thread caller([this, &okCount]() {
+        bool isEditing = false;
+        for (int32_t i = 0; i < rounds; ++i) {
+            if (extension_->GetExtensionEditStatus(isEditing) ==
+                ObjectorEditorExtensionErrCode::EXTENSION_OK) {
+                okCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    registerer.join();
+    caller.join();
+    EXPECT_EQ(okCount.load(), rounds);
+    // The callback is pre-registered, so every dispatch must have observed
+    // it: a lost callback means the map-wide snapshot skipped a live object.
+    EXPECT_EQ(g_testEditStatusCalls.load(), rounds);
+}
+
+/**
+ * @tc.name CreateObject_ConcurrentRegisterWriteToDataStream_001
+ * @tc.desc RegisterOnWriteToDataStreamFunc racing CreateObject's
+ *          snapshot+call: every successful create invokes the callback
+ *          exactly once; every rollback invokes nothing (Test)
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorExtensionTest, CreateObject_ConcurrentRegisterWriteToDataStream_001, TestSize.Level1)
+{
+    ResetEvents();
+    SetupInstance(*this);
+    // Custom attach: pin the freshly published object into the shared slot
+    // so the registerer's handle stays valid across a rolled-back create.
+    extension_->ceInstance_->onObjectAttachFunc = TestAttachPinsObject;
+    Stub stub;
+    stub.set(ADDR(&IPCSkeleton::GetCallingUid), MockGetCallingUid);
+    g_testWriteCalls.store(0);
+    constexpr int32_t rounds = 200;
+    std::atomic<int32_t> okCount = {0};
+    std::atomic<int32_t> nullCount = {0};
+    std::atomic<bool> stopRegistrations = {false};
+    std::thread registerer([&stopRegistrations]() {
+        while (!stopRegistrations.load(std::memory_order_relaxed)) {
+            std::shared_ptr<ContentEmbed_Object> pinned;
+            {
+                std::lock_guard<std::mutex> lock(g_testSlotMutex);
+                pinned = g_testObjectSlot;
+            }
+            if (pinned != nullptr) {
+                OH_ContentEmbed_Extension_RegisterOnWriteToDataStreamFunc(pinned.get(),
+                    TestWriteToDataStreamFunc);
+            }
+        }
+    });
+    for (int32_t i = 0; i < rounds; ++i) {
+        std::string documentId = "Test_create_doc_" + std::to_string(i);
+        ErrCode ret = extension_->CreateObject(
+            MakeDocument(documentId, ObjectEditor::OperateType::CREATE_BY_FILE), nullptr, TEST_CALLER_TOKEN_ID);
+        if (ret == ObjectorEditorExtensionErrCode::EXTENSION_OK) {
+            okCount.fetch_add(1, std::memory_order_relaxed);
+        } else if (ret == ObjectorEditorExtensionErrCode::EXTENSION_CALLBACK_NULL) {
+            nullCount.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            ADD_FAILURE() << "unexpected CreateObject ret: " << ret;
+        }
+    }
+    stopRegistrations.store(true);
+    registerer.join();
+    {
+        std::lock_guard<std::mutex> lock(g_testSlotMutex);
+        g_testObjectSlot = nullptr;
+    }
+    // Both outcomes are legal per round (the registerer may or may not have
+    // published before the create's snapshot), but their total is exact and
+    // each successful create invoked the write callback exactly once.
+    EXPECT_EQ(okCount.load() + nullCount.load(), rounds);
+    EXPECT_EQ(g_testWriteCalls.load(), okCount.load());
+    // Objects that stayed (ok path) remain in the map; rolled-back ones were
+    // erased under the same lock.
+    EXPECT_EQ(extension_->ceInstance_->objects.size(), static_cast<size_t>(okCount.load()));
 }
 
 /**

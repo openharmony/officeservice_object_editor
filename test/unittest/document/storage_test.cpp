@@ -2910,7 +2910,7 @@ HWTEST_F(StorageTest, ExtendEntry_V3StreamSizeLimit_003, TestSize.Level1)
 HWTEST_F(StorageTest, ExtendEntry_V3StreamSizeLimit_004, TestSize.Level1)
 {
     Storage storage(hmid);
-    Stream *stream = storage.GetStream("/oversize_end_to_end", true, false);
+    auto stream = storage.GetStream("/oversize_end_to_end", true, false);
     ASSERT_NE(stream, nullptr);
     // One oversized Write: EnsureWriteCapacity computes desiredSize = 0 + len,
     // the ExtendEntry guard rejects it, and no payload is copied from `chunk`
@@ -2946,7 +2946,7 @@ HWTEST_F(StorageTest, StorageIO_V4_002, TestSize.Level1)
 {
     constexpr uint32_t payloadSize = 64 * 1024; // spans multiple 4096-byte sectors
     Storage storage(hmid, CfbVersion::V4);
-    Stream *stream = storage.GetStream("/v4roundtrip", true, false);
+    auto stream = storage.GetStream("/v4roundtrip", true, false);
     ASSERT_NE(stream, nullptr);
     std::vector<Byte> payload(payloadSize, 0xAB);
     Stream &written = stream->Write(payload.data(), payloadSize);
@@ -2958,7 +2958,7 @@ HWTEST_F(StorageTest, StorageIO_V4_002, TestSize.Level1)
     Storage reloaded(path);
     ASSERT_EQ(reloaded.Result(), Storage::Ok);
     ASSERT_NE(reloaded.GetStream("/v4roundtrip", false, false), nullptr);
-    Stream *rs = reloaded.GetStream("/v4roundtrip", false, false);
+    auto rs = reloaded.GetStream("/v4roundtrip", false, false);
     EXPECT_EQ(rs->Size(), static_cast<StreamPos>(payloadSize));
     std::vector<Byte> back(payloadSize, 0);
     EXPECT_EQ(rs->Read(back.data(), payloadSize), static_cast<std::streamsize>(payloadSize));

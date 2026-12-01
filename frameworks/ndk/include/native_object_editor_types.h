@@ -17,6 +17,7 @@
 #define OHOS_OBJECT_EDITOR_NATIVE_OBJECT_EDITOR_TYPES_H
 
 #include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -95,7 +96,11 @@ struct ContentEmbed_Stream {
     ContentEmbed_Document *owner = nullptr;
     std::string path;
     OHOS::ObjectEditor::Storage *storage = nullptr;
-    OHOS::ObjectEditor::Stream *stream = nullptr;
+    // Shared ownership: Storage::DeleteEntry closes
+    // the stream and drops its reference; this cached copy keeps the closed
+    // Stream object alive so subsequent API calls fail fast instead of
+    // dereferencing freed memory.
+    std::shared_ptr<OHOS::ObjectEditor::Stream> stream = nullptr;
     OHOS::ObjectEditor::StreamPos pos = 0;
 };
 

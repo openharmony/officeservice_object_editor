@@ -256,7 +256,7 @@ HWTEST_F(PoleTest, Path_002, TestSize.Level1)
  */
 HWTEST_F(PoleTest, GetStream_001, TestSize.Level1)
 {
-    Stream *res = storage_->GetStream("", false, false);
+    auto res = storage_->GetStream("", false, false);
     EXPECT_EQ(res, nullptr);
 }
 
@@ -268,7 +268,7 @@ HWTEST_F(PoleTest, GetStream_001, TestSize.Level1)
 HWTEST_F(PoleTest, GetStream_002, TestSize.Level1)
 {
     storage_->io_ = nullptr;
-    Stream *res = storage_->GetStream("", false, false);
+    auto res = storage_->GetStream("", false, false);
     EXPECT_EQ(res, nullptr);
 }
 
@@ -280,7 +280,7 @@ HWTEST_F(PoleTest, GetStream_002, TestSize.Level1)
 HWTEST_F(PoleTest, GetStream_003, TestSize.Level1)
 {
     storage_->io_ = nullptr;
-    Stream *res = storage_->GetStream("test", false, false);
+    auto res = storage_->GetStream("test", false, false);
     EXPECT_EQ(res, nullptr);
 }
 
@@ -291,7 +291,7 @@ HWTEST_F(PoleTest, GetStream_003, TestSize.Level1)
  */
 HWTEST_F(PoleTest, GetStream_004, TestSize.Level1)
 {
-    Stream *res = storage_->GetStream("/test", false, false);
+    auto res = storage_->GetStream("/test", false, false);
     EXPECT_EQ(res, nullptr);
 }
 
@@ -302,7 +302,7 @@ HWTEST_F(PoleTest, GetStream_004, TestSize.Level1)
  */
 HWTEST_F(PoleTest, GetStream_005, TestSize.Level1)
 {
-    Stream *res = storage_->GetStream("/a/test", false, true);
+    auto res = storage_->GetStream("/a/test", false, true);
     EXPECT_EQ(res, nullptr);
 }
 
@@ -313,8 +313,66 @@ HWTEST_F(PoleTest, GetStream_005, TestSize.Level1)
  */
 HWTEST_F(PoleTest, GetStream_006, TestSize.Level1)
 {
-    Stream *res = storage_->GetStream("/a/test", true, true);
+    auto res = storage_->GetStream("/a/test", true, true);
     EXPECT_NE(res, nullptr);
+    // The create pass must have built the nested "/a/test" entry as an open,
+    // usable stream anchored at the requested path.
+    EXPECT_FALSE(res->IsClosed());
+    EXPECT_EQ(res->Path(), "/a/test");
+    const Byte data[] = {'a', 'b', 'c'};
+    res->Write(data, sizeof(data));
+    EXPECT_TRUE(storage_->Flush());
+    res->Seek(0);
+    Byte buf[sizeof(data)] = {0};
+    EXPECT_EQ(res->Read(buf, sizeof(buf)), static_cast<std::streamsize>(sizeof(buf)));
+    EXPECT_EQ(memcmp(buf, data, sizeof(data)), 0);
+    // reuse=true must hand back the SAME shared Stream object (shared-entry contract).
+    auto again = storage_->GetStream("/a/test", true, true);
+    EXPECT_EQ(again.get(), res.get());
+}
+
+/**
+ * @tc.name GetStream_007
+ * @tc.desc DeleteEntry drops storage ownership but a caller-held shared_ptr stays
+ *          alive and closed, so later calls fail fast instead of touching freed memory
+ * @tc.type FUNC
+ */
+HWTEST_F(PoleTest, GetStream_007, TestSize.Level1)
+{
+    auto stream = storage_->GetStream("/test_stream", true, false);
+    ASSERT_NE(stream, nullptr);
+    const Byte data[] = {'a', 'b', 'c'};
+    stream->Write(data, sizeof(data));
+    EXPECT_TRUE(storage_->DeleteEntry("/test_stream"));
+    // Storage no longer owns the stream, but our copy keeps it alive: it must
+    // report closed and fail fast instead of using freed memory.
+    EXPECT_TRUE(stream->IsClosed());
+    Byte buf[sizeof(data)] = {0};
+    EXPECT_EQ(stream->Read(buf, sizeof(buf)), 0);
+    EXPECT_TRUE(stream->Fail());
+    // The deleted entry is gone; only an explicit create rebuilds it.
+    EXPECT_EQ(storage_->GetStream("/test_stream", false, false), nullptr);
+    auto fresh = storage_->GetStream("/test_stream", true, false);
+    EXPECT_NE(fresh, nullptr);
+    EXPECT_FALSE(fresh->IsClosed());
+}
+
+/**
+ * @tc.name GetStream_008
+ * @tc.desc A stream outliving its Storage stays safe: ~Storage closes it and later calls fail fast
+ * @tc.type FUNC
+ */
+HWTEST_F(PoleTest, GetStream_008, TestSize.Level1)
+{
+    auto *heapStorage = new Storage(hmid);
+    auto stream = heapStorage->GetStream("/test_outlive", true, false);
+    ASSERT_NE(stream, nullptr);
+    delete heapStorage;
+    // Storage is gone; the shared_ptr keeps the (closed) Stream object alive.
+    EXPECT_TRUE(stream->IsClosed());
+    Byte buf[4] = {0};
+    EXPECT_EQ(stream->Read(buf, sizeof(buf)), 0);
+    EXPECT_TRUE(stream->Fail());
 }
 
 /**
@@ -709,6 +767,66 @@ HWTEST_F(PoleTest, Read_005, TestSize.Level1)
     Byte *data = new Byte[10];
     EXPECT_EQ(stream_->Read(data, 1), 0);
     delete[] data;
+}
+
+/**
+ * @tc.name ListEntriesAt_001
+ * @tc.desc Test ListEntriesAt with io_ null
+ * @tc.type: FUNC
+ */
+HWTEST_F(PoleTest, ListEntriesAt_001, TestSize.Level1)
+{
+    storage_->io_ = nullptr;
+    std::vector<const DirEntry *> result;
+    EXPECT_FALSE(storage_->ListEntriesAt("/dir", result));
+}
+
+/**
+ * @tc.name ListEntriesAt_002
+ * @tc.desc Test ListEntriesAt with missing paths and file paths
+ * @tc.type: FUNC
+ */
+HWTEST_F(PoleTest, ListEntriesAt_002, TestSize.Level1)
+{
+    std::vector<const DirEntry *> result;
+    EXPECT_FALSE(storage_->ListEntriesAt("/missing", result));
+    EXPECT_FALSE(storage_->ListEntriesAt("missing", result));
+    ASSERT_NE(storage_->GetStorage("/dirA", true), nullptr);
+    ASSERT_NE(storage_->GetStream("/dirA/fileA", true), nullptr);
+    // A file is not a directory.
+    EXPECT_FALSE(storage_->ListEntriesAt("/dirA/fileA", result));
+}
+
+/**
+ * @tc.name ListEntriesAt_003
+ * @tc.desc ListEntriesAt must list the target directory without reading or
+ *          moving the shared current_ cursor
+ * @tc.type: FUNC
+ */
+HWTEST_F(PoleTest, ListEntriesAt_003, TestSize.Level1)
+{
+    ASSERT_NE(storage_->GetStorage("/dirA", true), nullptr);
+    ASSERT_NE(storage_->GetStorage("/dirA/sub", true), nullptr);
+    ASSERT_NE(storage_->GetStream("/dirA/fileA", true), nullptr);
+    ASSERT_NE(storage_->GetStorage("/dirB", true), nullptr);
+    // Park the shared cursor on /dirB — exactly the state the old
+    // save->EnterDirectory->ListEntries->restore dance corrupted.
+    ASSERT_TRUE(storage_->EnterDirectory("/dirB"));
+
+    std::vector<const DirEntry *> result;
+    EXPECT_TRUE(storage_->ListEntriesAt("/dirA", result));
+    EXPECT_EQ(result.size(), 2u); // sub + fileA
+    result.clear();
+    EXPECT_TRUE(storage_->ListEntriesAt("/", result));
+    EXPECT_EQ(result.size(), 2u); // dirA + dirB
+    // Relative names anchor at the root, never at the parked cursor.
+    result.clear();
+    EXPECT_TRUE(storage_->ListEntriesAt("dirA", result));
+    EXPECT_EQ(result.size(), 2u);
+    // The cursor is still parked on /dirB after all listings.
+    std::string cur;
+    storage_->Path(cur);
+    EXPECT_EQ(cur, "/dirB");
 }
 
 }

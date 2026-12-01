@@ -14,6 +14,7 @@
  */
 
 #include <filesystem>
+#include <mutex>
 #include "nlohmann/json.hpp"
 
 #include "hilog_object_editor.h"
@@ -118,16 +119,23 @@ ObjectEditorManagerDatabase::~ObjectEditorManagerDatabase()
 void ObjectEditorManagerDatabase::Init()
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::DATABASE, "in");
-    if (store_ != nullptr) {
+    if (SnapshotStore() != nullptr) {
         OBJECT_EDITOR_LOGW(ObjectEditorDomain::DATABASE, "duplicate init");
         return;
     }
     HandleOpenDb();
     if (!InitSubscriber()) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "init subscriber fail");
+        std::lock_guard<std::shared_mutex> lock(storeMutex_);
         store_ = nullptr;
         return;
     }
+}
+
+std::shared_ptr<NativeRdb::RdbStore> ObjectEditorManagerDatabase::SnapshotStore() const
+{
+    std::shared_lock<std::shared_mutex> lock(storeMutex_);
+    return store_;
 }
 
 void ObjectEditorManagerDatabase::HandleOpenDb()
@@ -157,6 +165,7 @@ void ObjectEditorManagerDatabase::HandleOpenDb()
     ObjectEditorManagerErrCode errCode = RefreshDb();
     if (errCode != ObjectEditorManagerErrCode::SA_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "RefreshDb failed, errCode: %{public}d", errCode);
+        std::lock_guard<std::shared_mutex> lock(storeMutex_);
         store_ = nullptr;
         return;
     }
@@ -185,24 +194,34 @@ bool ObjectEditorManagerDatabase::OpenDb()
     config.SetTokenizer(NativeRdb::CUSTOM_TOKENIZER);
     ObjectEditorOpenCallback helper;
     int32_t errCode = NativeRdb::E_OK;
-    store_ = NativeRdb::RdbHelper::GetRdbStore(config, version, helper, errCode);
-    if (errCode != NativeRdb::E_OK || store_ == nullptr) {
+    // Keep the new store local until its tables are verified, then publish it
+    // under storeMutex_: readers either see the old store or the fully
+    // initialized new one.
+    std::shared_ptr<NativeRdb::RdbStore> store = NativeRdb::RdbHelper::GetRdbStore(config, version, helper, errCode);
+    if (errCode != NativeRdb::E_OK || store == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "get store failed, errCode: %{public}d", errCode);
+        std::lock_guard<std::shared_mutex> lock(storeMutex_);
         store_ = nullptr;
         return false;
     }
-    if (!CreateDefaultTable()) {
+    if (!CreateDefaultTable(store)) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "create default table fail");
+        std::lock_guard<std::shared_mutex> lock(storeMutex_);
         store_ = nullptr;
         return false;
     }
+    std::lock_guard<std::shared_mutex> lock(storeMutex_);
+    store_ = store;
     return true;
 }
 
 bool ObjectEditorManagerDatabase::DeleteDb()
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::DATABASE, "in");
-    store_ = nullptr;
+    {
+        std::lock_guard<std::shared_mutex> lock(storeMutex_);
+        store_ = nullptr;
+    }
     int32_t errCode = NativeRdb::RdbHelper::DeleteRdbStore(dbPath_);
     if (errCode != NativeRdb::E_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "delete db fail");
@@ -211,11 +230,11 @@ bool ObjectEditorManagerDatabase::DeleteDb()
     return true;
 }
 
-bool ObjectEditorManagerDatabase::CreateDefaultTable()
+bool ObjectEditorManagerDatabase::CreateDefaultTable(const std::shared_ptr<NativeRdb::RdbStore> &store)
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::DATABASE, "in");
     std::vector<std::string> defaultSqlList = GetDefaultDbSql();
-    if (!ExecuteTransactionSql(defaultSqlList)) {
+    if (!ExecuteTransactionSql(store, defaultSqlList)) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "ExecuteSqlList failed");
         return false;
     }
@@ -250,34 +269,35 @@ bool ObjectEditorManagerDatabase::InitSubscriber()
     return true;
 }
 
-bool ObjectEditorManagerDatabase::ExecuteTransactionSql(const std::vector<std::string> &sqlList)
+bool ObjectEditorManagerDatabase::ExecuteTransactionSql(const std::shared_ptr<NativeRdb::RdbStore> &store,
+    const std::vector<std::string> &sqlList)
 {
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::DATABASE, "in");
     if (sqlList.empty()) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "sqlList is empty");
         return true;
     }
-    if (store_ == nullptr) {
+    if (store == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "store is null");
         return false;
     }
-    int32_t ret = store_->BeginTransaction();
+    int32_t ret = store->BeginTransaction();
     if (ret != NativeRdb::E_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "BeginTransaction failed, errCode: %{public}d", ret);
         return false;
     }
     for (const auto &sql : sqlList) {
-        ret = store_->ExecuteSql(sql);
+        ret = store->ExecuteSql(sql);
         if (ret != NativeRdb::E_OK) {
             OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "ExecuteSql failed, errCode: %{public}d", ret);
-            store_->RollBack();
+            store->RollBack();
             return false;
         }
     }
-    ret = store_->Commit();
+    ret = store->Commit();
     if (ret != NativeRdb::E_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "Commit failed, errCode: %{public}d", ret);
-        store_->RollBack();
+        store->RollBack();
         return false;
     }
     return true;
@@ -286,7 +306,11 @@ bool ObjectEditorManagerDatabase::ExecuteTransactionSql(const std::vector<std::s
 void ObjectEditorManagerDatabase::AddBundle(const std::string &bundleName)
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::DATABASE, "bundleName: %{public}s", bundleName.c_str());
-    if (store_ == nullptr) {
+    // One snapshot for the whole flow: the RdbStore
+    // object outlives a concurrent Init/user-switch reassignment and the
+    // transaction below always runs on one store instance.
+    std::shared_ptr<NativeRdb::RdbStore> store = SnapshotStore();
+    if (store == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "store is null");
         return;
     }
@@ -301,20 +325,20 @@ void ObjectEditorManagerDatabase::AddBundle(const std::string &bundleName)
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "GetBundleInfoValuesBuckets failed");
         return;
     }
-    int32_t ret = store_->BeginTransaction();
+    int32_t ret = store->BeginTransaction();
     if (ret != NativeRdb::E_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "BeginTransaction failed, errCode: %{public}d", ret);
         return;
     }
-    if (!DoInsert(buckets)) {
+    if (!DoInsert(store, buckets)) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "DoInsert failed");
-        store_->RollBack();
+        store->RollBack();
         return;
     }
-    ret = store_->Commit();
+    ret = store->Commit();
     if (ret != NativeRdb::E_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "Commit failed, errCode: %{public}d", ret);
-        store_->RollBack();
+        store->RollBack();
         return;
     }
     NativeRdb::ValueObject value;
@@ -328,10 +352,11 @@ void ObjectEditorManagerDatabase::AddBundle(const std::string &bundleName)
         "BUNDLENAME", bundleName, "OEID", oeid, "REGISTERTYPE", "install");
 }
 
-bool ObjectEditorManagerDatabase::HasRegisteredOEFormat(const std::string &bundleName, std::string &oeid) const
+bool ObjectEditorManagerDatabase::HasRegisteredOEFormat(const std::shared_ptr<NativeRdb::RdbStore> &store,
+    const std::string &bundleName, std::string &oeid) const
 {
     std::shared_ptr<NativeRdb::AbsSharedResultSet> pResultSet = nullptr;
-    ObjectEditorManagerErrCode errCode = QueryBySql(
+    ObjectEditorManagerErrCode errCode = QueryBySql(store,
         "SELECT oeid FROM object_editor_info WHERE bundle_name = ?", pResultSet, { bundleName });
     if (errCode != ObjectEditorManagerErrCode::SA_OK || pResultSet == nullptr) {
         return false;
@@ -351,24 +376,26 @@ bool ObjectEditorManagerDatabase::HasRegisteredOEFormat(const std::string &bundl
 void ObjectEditorManagerDatabase::RemoveBundle(const std::string &bundleName)
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::DATABASE, "bundleName: %{public}s", bundleName.c_str());
-    if (store_ == nullptr) {
+    // One snapshot for the whole transaction.
+    std::shared_ptr<NativeRdb::RdbStore> store = SnapshotStore();
+    if (store == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "store is null");
         return;
     }
-    int32_t ret = store_->BeginTransaction();
+    int32_t ret = store->BeginTransaction();
     if (ret != NativeRdb::E_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "BeginTransaction failed, errCode: %{public}d", ret);
         return;
     }
-    if (!DoDeleteBundle(bundleName)) {
+    if (!DoDeleteBundle(store, bundleName)) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "DoDeleteBundle failed");
-        store_->RollBack();
+        store->RollBack();
         return;
     }
-    ret = store_->Commit();
+    ret = store->Commit();
     if (ret != NativeRdb::E_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "Commit failed, errCode: %{public}d", ret);
-        store_->RollBack();
+        store->RollBack();
         return;
     }
 }
@@ -376,7 +403,9 @@ void ObjectEditorManagerDatabase::RemoveBundle(const std::string &bundleName)
 void ObjectEditorManagerDatabase::UpdateBundle(const std::string &bundleName)
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::DATABASE, "bundleName: %{public}s", bundleName.c_str());
-    if (store_ == nullptr) {
+    // One snapshot for the whole transaction.
+    std::shared_ptr<NativeRdb::RdbStore> store = SnapshotStore();
+    if (store == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "store is null");
         return;
     }
@@ -391,25 +420,25 @@ void ObjectEditorManagerDatabase::UpdateBundle(const std::string &bundleName)
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "GetBundleInfoValuesBuckets failed");
         return;
     }
-    int32_t ret = store_->BeginTransaction();
+    int32_t ret = store->BeginTransaction();
     if (ret != NativeRdb::E_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "BeginTransaction failed, errCode: %{public}d", ret);
         return;
     }
-    if (!DoDeleteBundle(bundleName)) {
+    if (!DoDeleteBundle(store, bundleName)) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "DoDeleteBundle failed");
-        store_->RollBack();
+        store->RollBack();
         return;
     }
-    if (!DoInsert(buckets)) {
+    if (!DoInsert(store, buckets)) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "DoInsert failed");
-        store_->RollBack();
+        store->RollBack();
         return;
     }
-    ret = store_->Commit();
+    ret = store->Commit();
     if (ret != NativeRdb::E_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "Commit failed, errCode: %{public}d", ret);
-        store_->RollBack();
+        store->RollBack();
         return;
     }
     NativeRdb::ValueObject value;
@@ -458,10 +487,11 @@ ObjectEditorManagerErrCode ObjectEditorManagerDatabase::GetBundleInfoValuesBucke
     return ObjectEditorManagerErrCode::SA_OK;
 }
 
-bool ObjectEditorManagerDatabase::DoInsert(const std::vector<NativeRdb::ValuesBucket> &buckets)
+bool ObjectEditorManagerDatabase::DoInsert(const std::shared_ptr<NativeRdb::RdbStore> &store,
+    const std::vector<NativeRdb::ValuesBucket> &buckets)
 {
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::DATABASE, "in");
-    if (store_ == nullptr) {
+    if (store == nullptr) {
         OBJECT_EDITOR_LOGW(ObjectEditorDomain::DATABASE, "store is null");
         return false;
     }
@@ -469,7 +499,7 @@ bool ObjectEditorManagerDatabase::DoInsert(const std::vector<NativeRdb::ValuesBu
         OBJECT_EDITOR_LOGW(ObjectEditorDomain::DATABASE, "buckets is empty");
         return true;
     }
-    std::pair<int32_t, int64_t> result = store_->BatchInsert(TABLE_NAME, buckets,
+    std::pair<int32_t, int64_t> result = store->BatchInsert(TABLE_NAME, buckets,
         NativeRdb::ConflictResolution::ON_CONFLICT_IGNORE);
     if (result.first != NativeRdb::E_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "failed: %{public}d", result.first);
@@ -479,17 +509,18 @@ bool ObjectEditorManagerDatabase::DoInsert(const std::vector<NativeRdb::ValuesBu
     return true;
 }
 
-bool ObjectEditorManagerDatabase::DoDeleteBundle(const std::string &bundleName)
+bool ObjectEditorManagerDatabase::DoDeleteBundle(const std::shared_ptr<NativeRdb::RdbStore> &store,
+    const std::string &bundleName)
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::DATABASE, "bundleName: %{public}s", bundleName.c_str());
-    if (store_ == nullptr) {
+    if (store == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "store is null");
         return false;
     }
     NativeRdb::AbsRdbPredicates predicates(TABLE_NAME);
     predicates.EqualTo("bundle_name", NativeRdb::ValueObject(bundleName));
     int32_t rows = 0;
-    int32_t ret = store_->Delete(rows, predicates);
+    int32_t ret = store->Delete(rows, predicates);
     if (ret != NativeRdb::E_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "failed: %{public}d", ret);
         return false;
@@ -497,7 +528,7 @@ bool ObjectEditorManagerDatabase::DoDeleteBundle(const std::string &bundleName)
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::DATABASE, "rows:%{public}d", rows);
     ObjectEditorManagerResmgr::GetInstance().RemoveBundle(bundleName);
     std::string oeid;
-    bool isOERegistered = HasRegisteredOEFormat(bundleName, oeid);
+    bool isOERegistered = HasRegisteredOEFormat(store, bundleName, oeid);
     if (isOERegistered) {
         HiSysEventWrite(OBJECT_EDITOR, "REGISTER_EXTENSION", OHOS::HiviewDFX::HiSysEvent::EventType::STATISTIC,
             "BUNDLENAME", bundleName, "OEID", oeid, "REGISTERTYPE", "uninstall");
@@ -509,9 +540,10 @@ ObjectEditorManagerErrCode ObjectEditorManagerDatabase::GetObjectEditorFormatByO
     const std::string &oeid, std::unique_ptr<ObjectEditorFormat> &format) const
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::DATABASE, "oeid: %{private}s", oeid.c_str());
+    std::shared_ptr<NativeRdb::RdbStore> store = SnapshotStore();
     std::shared_ptr<NativeRdb::AbsSharedResultSet> resultSet = nullptr;
     std::string sql = "SELECT oeid, bundle_name, module_name, ability_name from object_editor_info WHERE oeid = ?";
-    ObjectEditorManagerErrCode errCode = QueryBySql(sql, resultSet, { oeid });
+    ObjectEditorManagerErrCode errCode = QueryBySql(store, sql, resultSet, { oeid });
     if (errCode != ObjectEditorManagerErrCode::SA_OK || resultSet == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "query failed");
         return errCode;
@@ -539,10 +571,11 @@ ObjectEditorManagerErrCode ObjectEditorManagerDatabase::GetObjectEditorFormatByO
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::DATABASE, "oeid: %{private}s, minVersion: %{private}s",
         oeid.c_str(), minVersion.c_str());
+    std::shared_ptr<NativeRdb::RdbStore> store = SnapshotStore();
     std::shared_ptr<NativeRdb::AbsSharedResultSet> resultSet = nullptr;
     std::string sql = "SELECT oeid, bundle_name, module_name, ability_name from object_editor_info"
        " WHERE oeid = ? and version >= ?";
-    ObjectEditorManagerErrCode errCode = QueryBySql(sql, resultSet, { oeid, minVersion });
+    ObjectEditorManagerErrCode errCode = QueryBySql(store, sql, resultSet, { oeid, minVersion });
     if (errCode != ObjectEditorManagerErrCode::SA_OK || resultSet == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "query failed");
         return errCode;
@@ -574,8 +607,9 @@ ObjectEditorManagerErrCode ObjectEditorManagerDatabase::GetObjectEditorFormatByO
     if (!ObjectEditorConfig::GetInstance().IsSupportObjectEditor()) {
         return ObjectEditorManagerErrCode::SA_DB_QUERY_EMPTY;
     }
+    std::shared_ptr<NativeRdb::RdbStore> store = SnapshotStore();
     std::shared_ptr<NativeRdb::AbsSharedResultSet> resultSet = nullptr;
-    ObjectEditorManagerErrCode errCode = QueryBySql("SELECT oeid, bundle_name, module_name, resource_path,"
+    ObjectEditorManagerErrCode errCode = QueryBySql(store, "SELECT oeid, bundle_name, module_name, resource_path,"
         " hap_path, file_exts, name_id, description_id, icon_id from object_editor_info WHERE oeid = ?",
         resultSet, { oeid });
     if (errCode != ObjectEditorManagerErrCode::SA_OK || resultSet == nullptr) {
@@ -607,8 +641,9 @@ ObjectEditorManagerErrCode ObjectEditorManagerDatabase::GetObjectEditorFormatsBy
     if (!ObjectEditorConfig::GetInstance().IsSupportObjectEditor()) {
         return ObjectEditorManagerErrCode::SA_DB_QUERY_EMPTY;
     }
+    std::shared_ptr<NativeRdb::RdbStore> store = SnapshotStore();
     std::shared_ptr<NativeRdb::AbsSharedResultSet> resultSet = nullptr;
-    ObjectEditorManagerErrCode errCode = QueryBySql("SELECT oeid, bundle_name, module_name, resource_path,"
+    ObjectEditorManagerErrCode errCode = QueryBySql(store, "SELECT oeid, bundle_name, module_name, resource_path,"
         " hap_path, file_exts, name_id, description_id, icon_id from object_editor_info", resultSet);
     if (errCode != ObjectEditorManagerErrCode::SA_OK || resultSet == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "query failed");
@@ -644,8 +679,9 @@ ObjectEditorManagerErrCode ObjectEditorManagerDatabase::GetObjectEditorFormatsBy
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "invalid file ext");
         return ObjectEditorManagerErrCode::SA_INVALID_PARAMETER;
     }
+    std::shared_ptr<NativeRdb::RdbStore> store = SnapshotStore();
     std::shared_ptr<NativeRdb::AbsSharedResultSet> resultSet = nullptr;
-    ObjectEditorManagerErrCode errCode = QueryBySql("SELECT oeid, bundle_name, module_name, ability_name,"
+    ObjectEditorManagerErrCode errCode = QueryBySql(store, "SELECT oeid, bundle_name, module_name, ability_name,"
         " file_exts from object_editor_info WHERE file_exts like ? ORDER BY create_time DESC",
         resultSet, { "%" + fileExt + "%" });
     if (errCode != ObjectEditorManagerErrCode::SA_OK || resultSet == nullptr) {
@@ -679,16 +715,16 @@ ObjectEditorManagerErrCode ObjectEditorManagerDatabase::GetObjectEditorFormatsBy
     return ObjectEditorManagerErrCode::SA_OK;
 }
 
-ObjectEditorManagerErrCode ObjectEditorManagerDatabase::QueryBySql(const std::string &sql,
-    std::shared_ptr<NativeRdb::AbsSharedResultSet> &resultSet,
+ObjectEditorManagerErrCode ObjectEditorManagerDatabase::QueryBySql(const std::shared_ptr<NativeRdb::RdbStore> &store,
+    const std::string &sql, std::shared_ptr<NativeRdb::AbsSharedResultSet> &resultSet,
     const std::vector<NativeRdb::ValueObject> &whereArgs) const
 {
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::DATABASE, "sql: %{private}s", sql.c_str());
-    if (store_ == nullptr) {
+    if (store == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "store is null");
         return ObjectEditorManagerErrCode::SA_DB_ERR;
     }
-    resultSet = store_->QuerySql(sql, whereArgs);
+    resultSet = store->QuerySql(sql, whereArgs);
     if (resultSet == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "null resultSet");
         return ObjectEditorManagerErrCode::SA_DB_QUERY_FAIL;
@@ -701,12 +737,13 @@ ObjectEditorManagerErrCode ObjectEditorManagerDatabase::QueryBySql(const std::st
     return ObjectEditorManagerErrCode::SA_OK;
 }
 
-std::map<std::string, int64_t> ObjectEditorManagerDatabase::GetBundleNameAndCreateTime() const
+std::map<std::string, int64_t> ObjectEditorManagerDatabase::GetBundleNameAndCreateTime(
+    const std::shared_ptr<NativeRdb::RdbStore> &store) const
 {
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::DATABASE, "in");
     std::shared_ptr<NativeRdb::AbsSharedResultSet> resultSet = nullptr;
     std::string sql = "SELECT DISTINCT bundle_name, create_time from object_editor_info";
-    ObjectEditorManagerErrCode errCode = QueryBySql(sql, resultSet);
+    ObjectEditorManagerErrCode errCode = QueryBySql(store, sql, resultSet);
     if (errCode != ObjectEditorManagerErrCode::SA_OK || resultSet == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "queryBySql failed");
         return {};
@@ -762,6 +799,7 @@ void ObjectEditorManagerDatabase::ParseExtensionInfos(const std::map<std::string
 }
 
 ObjectEditorManagerErrCode ObjectEditorManagerDatabase::PrepareRefreshDb(
+    const std::shared_ptr<NativeRdb::RdbStore> &store,
     std::vector<NativeRdb::ValuesBucket> &buckets, std::set<std::string> &oldBundles) const
 {
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::DATABASE, "in");
@@ -778,45 +816,60 @@ ObjectEditorManagerErrCode ObjectEditorManagerDatabase::PrepareRefreshDb(
     if (extensionInfos.empty()) {
         OBJECT_EDITOR_LOGW(ObjectEditorDomain::DATABASE, "extensionInfos is empty");
     }
-    std::map<std::string, int64_t> dbBundles = GetBundleNameAndCreateTime();
+    std::map<std::string, int64_t> dbBundles = GetBundleNameAndCreateTime(store);
     ParseExtensionInfos(dbBundles, extensionInfos, buckets, oldBundles);
+    return ObjectEditorManagerErrCode::SA_OK;
+}
+
+ObjectEditorManagerErrCode ObjectEditorManagerDatabase::ApplyRefreshTransaction(
+    const std::shared_ptr<NativeRdb::RdbStore> &store,
+    std::vector<NativeRdb::ValuesBucket> &buckets, const std::set<std::string> &oldBundles)
+{
+    int32_t ret = store->BeginTransaction();
+    if (ret != NativeRdb::E_OK) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "BeginTransaction failed");
+        return ObjectEditorManagerErrCode::SA_DB_ERR;
+    }
+    for (const auto &bundleName : oldBundles) {
+        if (!DoDeleteBundle(store, bundleName)) {
+            store->RollBack();
+            return ObjectEditorManagerErrCode::SA_DB_DELETE_FAIL;
+        }
+    }
+    if (!DoInsert(store, buckets)) {
+        store->RollBack();
+        return ObjectEditorManagerErrCode::SA_DB_INSERT_FAIL;
+    }
+    ret = store->Commit();
+    if (ret != NativeRdb::E_OK) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "commit failed, errCode:%{public}d", ret);
+        store->RollBack();
+        return ObjectEditorManagerErrCode::SA_DB_ERR;
+    }
     return ObjectEditorManagerErrCode::SA_OK;
 }
 
 ObjectEditorManagerErrCode ObjectEditorManagerDatabase::RefreshDb()
 {
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::DATABASE, "in");
-    if (store_ == nullptr) {
+    // One snapshot for the whole refresh flow: the
+    // read phase and the transaction below see the same store instance.
+    std::shared_ptr<NativeRdb::RdbStore> store = SnapshotStore();
+    if (store == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "store is null");
         return ObjectEditorManagerErrCode::SA_DB_ERR;
     }
     std::vector<NativeRdb::ValuesBucket> buckets;
     std::set<std::string> oldBundles;
-    ObjectEditorManagerErrCode errCode = PrepareRefreshDb(buckets, oldBundles);
+    ObjectEditorManagerErrCode errCode = PrepareRefreshDb(store, buckets, oldBundles);
     if (errCode != ObjectEditorManagerErrCode::SA_OK) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "PrepareRefreshDb failed");
         return errCode;
     }
-    int32_t ret = store_->BeginTransaction();
-    if (ret != NativeRdb::E_OK) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "BeginTransaction failed");
-        return ObjectEditorManagerErrCode::SA_DB_ERR;
-    }
-    for (const auto &bundleName : oldBundles) {
-        if (!DoDeleteBundle(bundleName)) {
-            store_->RollBack();
-            return ObjectEditorManagerErrCode::SA_DB_DELETE_FAIL;
-        }
-    }
-    if (!DoInsert(buckets)) {
-        store_->RollBack();
-        return ObjectEditorManagerErrCode::SA_DB_INSERT_FAIL;
-    }
-    ret = store_->Commit();
-    if (ret != NativeRdb::E_OK) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "commit failed, errCode:%{public}d", ret);
-        store_->RollBack();
-        return ObjectEditorManagerErrCode::SA_DB_ERR;
+    errCode = ApplyRefreshTransaction(store, buckets, oldBundles);
+    if (errCode != ObjectEditorManagerErrCode::SA_OK) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DATABASE, "ApplyRefreshTransaction failed");
+        return errCode;
     }
     NativeRdb::ValueObject oeidValue;
     NativeRdb::ValueObject bundleNameValue;

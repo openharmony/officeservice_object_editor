@@ -250,6 +250,12 @@ public:
     }
     void Children(size_t index, std::vector<size_t> &) const;
     void ListDirectory(std::vector<const DirEntry *> &) const;
+    // Lists the children of an absolute path without touching the current_
+    // cursor: the save->EnterDirectory->ListDirectory->restore dance mutated
+    // the shared cursor across four separate lock acquisitions, letting
+    // concurrent traversals corrupt each other.
+    // Relative paths are resolved against the root, never against current_.
+    bool ListEntriesAt(const std::string &path, std::vector<const DirEntry *> &result) const;
     const DirEntry *Entry(size_t index) const;
     DirEntry *GetEntryAt(size_t index);
 public:
