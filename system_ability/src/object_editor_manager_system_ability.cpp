@@ -69,6 +69,7 @@ std::mutex ObjectEditorManagerSystemAbility::mutexTimer_;
 std::condition_variable ObjectEditorManagerSystemAbility::cvTimer_;
 std::mutex ObjectEditorManagerSystemAbility::connectionMapMutex_;
 std::map<sptr<IRemoteObject>, sptr<ObjectEditorConnection>> ObjectEditorManagerSystemAbility::connectionMap_;
+std::mutex ObjectEditorManagerSystemAbility::connectMutex_;
 std::string ObjectEditorManagerSystemAbility::permissionClient_("ohos.permission.CONNECT_OBJECTEDITOR_EXTENSION");
 std::mutex ObjectEditorManagerSystemAbility::extensionStopReasonMapMutex_;
 std::map<sptr<IRemoteObject>, std::shared_ptr<ExtensionStop>> ObjectEditorManagerSystemAbility::extensionStopReasonMap_;
@@ -940,6 +941,19 @@ bool ObjectEditorManagerSystemAbility::ConnectObjectEditorExtAbility(
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::SA, "client bundle name is empty");
         return false;
     }
+    // hold connectMutex_ across CheckConnectionLimit + StartConnect + the connectionMap_ insert so the
+    // check-then-insert is atomic. Two concurrent StartObjectEditorExtension
+    // IPCs for the same extension used to interleave here: both checks missed
+    // the map, both created an ObjectEditorConnection, and the second insert
+    // overwrote the first entry - the overwritten connection's timer thread
+    // kept running on the orphaned object and later disconnected the live
+    // extension. Serialized, the second request finds the first connection
+    // (in flight or inserted) and reuses it. Held across StartConnect's
+    // wait on purpose: concurrent connect requests for the same extension
+    // must wait for the in-flight one anyway, and connectionMapMutex_ itself
+    // is never held across the binder wait (erase/stop/idle paths stay
+    // unblocked). connectMutex_ -> connectionMapMutex_ is the only nesting.
+    std::lock_guard<std::mutex> connectLock(connectMutex_);
     if (!CheckConnectionLimit(clientBundleName, format, remoteObject)) {
         isExceed = true;
         return false;

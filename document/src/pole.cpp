@@ -44,8 +44,7 @@ Storage::~Storage()
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     // Close every open stream before member destruction: Close() drains
     // in-flight Read/Write on Stream* handles shared via GetStream(reuse=true),
-    // so destroying the Stream objects cannot race a concurrent operation
-    // (FCT CONC-20261008 bug1).
+    // so destroying the Stream objects cannot race a concurrent operation.
     for (const auto &stream : streams_) {
         if (stream) {
             stream->Close();
@@ -267,8 +266,8 @@ bool Storage::DeleteEntry(const std::string &path)
     // Close matching streams (including child streams of a deleted directory)
     // BEFORE the DirEntry is destroyed: Close() drains in-flight Read/Write on
     // the shared Stream* and makes later calls fail fast, so no operation can
-    // dereference the freed entry while io_->DeleteEntry removes it
-    // (FCT CONC-20261008 bug1). Empty paths never match: with path == "" the
+    // dereference the freed entry while io_->DeleteEntry removes it.
+    // Empty paths never match: with path == "" the
     // child prefix "/" would close every stream although the delete always fails.
     // Fail-closed: if io_->DeleteEntry fails afterwards, the closed streams stay
     // closed and keep failing fast instead of touching a possibly torn entry.
@@ -286,7 +285,7 @@ bool Storage::DeleteEntry(const std::string &path)
     }
     bool result = io_->DeleteEntry(path);
     if (result) {
-        streams_.remove_if([&](const std::unique_ptr<Stream> &stream) {
+        streams_.remove_if([&path](const std::unique_ptr<Stream> &stream) {
             return stream && stream->Path() == path;
         });
     }

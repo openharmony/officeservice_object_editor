@@ -20,7 +20,13 @@
 namespace OHOS {
 namespace ObjectEditor {
 ObjectEditorExtensionDeathRecipient::ObjectEditorExtensionDeathRecipient(
-    struct ContentEmbed_ExtensionProxy *proxy) : proxy_(proxy)
+    struct ContentEmbed_ExtensionProxy *proxy) : proxy_(proxy), ctx_(std::make_shared<ExtensionDeathCtx>())
+{
+}
+
+ObjectEditorExtensionDeathRecipient::ObjectEditorExtensionDeathRecipient(
+    struct ContentEmbed_ExtensionProxy *proxy, const std::shared_ptr<ExtensionDeathCtx> &ctx)
+    : proxy_(proxy), ctx_(ctx)
 {
 }
 
@@ -32,15 +38,46 @@ ObjectEditorExtensionDeathRecipient::~ObjectEditorExtensionDeathRecipient()
 void ObjectEditorExtensionDeathRecipient::OnRemoteDied(const OHOS::wptr<OHOS::IRemoteObject> &remoteObject)
 {
     OBJECT_EDITOR_LOGW(ObjectEditorDomain::CLIENT, "extension remote died");
-    if (proxy_ == nullptr || proxy_->onErrorFunc == nullptr) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT, "proxy is null");
+    // snapshot proxy_ and mark the dispatch under
+    // the shared ctx lock. The destroy path either sees dispatchCount > 0 and
+    // refuses (deleting the proxy would free the memory this callback is
+    // about to read - RemoveDeathRecipient does not join a running callback),
+    // or it invalidates the ctx first and this dispatch bails out before
+    // touching the proxy at all.
+    struct ContentEmbed_ExtensionProxy *proxy = nullptr;
+    std::shared_ptr<ExtensionDeathCtx> ctx = ctx_;
+    {
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        if (!ctx->invalidated) {
+            proxy = proxy_;
+            ++ctx->dispatchCount;
+        }
+    }
+    if (proxy == nullptr) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT, "proxy is null or invalidated");
         return;
     }
-    if (proxy_->objectEditorService != nullptr) {
-        sptr<IRemoteObject> oeExtensionRemoteObject = proxy_->objectEditorService->GetRemoteObject();
+    // The user callback and the QueryExtensionStopReason IPC it is wrapped
+    // with run outside the ctx lock (constitution: callbacks run lock-free).
+    NotifyExtensionAbnormalExit(proxy);
+    {
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        --ctx->dispatchCount;
+    }
+}
+
+void ObjectEditorExtensionDeathRecipient::NotifyExtensionAbnormalExit(
+    struct ContentEmbed_ExtensionProxy *proxy)
+{
+    if (proxy->onErrorFunc == nullptr) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT, "onErrorFunc is null");
+        return;
+    }
+    if (proxy->objectEditorService != nullptr) {
+        sptr<IRemoteObject> oeExtensionRemoteObject = proxy->objectEditorService->GetRemoteObject();
         if (oeExtensionRemoteObject == nullptr) {
             OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT, "extension remote object is null");
-            proxy_->onErrorFunc(proxy_, ContentEmbed_ErrorCode::CE_ERR_EXTENSION_ABNORMAL_EXIT);
+            proxy->onErrorFunc(proxy, ContentEmbed_ErrorCode::CE_ERR_EXTENSION_ABNORMAL_EXIT);
             return;
         }
         ExtensionStopReason stopReason = ExtensionStopReason::UNKNOWN;
@@ -51,7 +88,7 @@ void ObjectEditorExtensionDeathRecipient::OnRemoteDied(const OHOS::wptr<OHOS::IR
             return;
         }
     }
-    proxy_->onErrorFunc(proxy_, ContentEmbed_ErrorCode::CE_ERR_EXTENSION_ABNORMAL_EXIT);
+    proxy->onErrorFunc(proxy, ContentEmbed_ErrorCode::CE_ERR_EXTENSION_ABNORMAL_EXIT);
 }
 
 } // namespace ObjectEditor

@@ -113,10 +113,10 @@ sptr<ISystemAbilityManager> MockGetSystemAbilityManager()
     return std::make_shared<OHOS::AbilityRuntime::ApplicationContext>();
 }
 
-// bug11 (CONC-20261008) regression-test constants and helpers.
+// regression-test constants and helpers.
 constexpr int32_t TEST_LOAD_CALLBACK_WAIT_MS = 3000; // bound for samgr callback capture
 constexpr int32_t TEST_LOAD_DIED_ROUNDS = 100;       // concurrent load/die stress rounds
-constexpr int32_t TEST_LISTENER_RACE_ROUNDS = 200;   // bug12 subscribe/unsubscribe stress rounds
+constexpr int32_t TEST_LISTENER_RACE_ROUNDS = 200;   // subscribe/unsubscribe stress rounds
 
 // A proxy-looking remote for GetObjectEditorProxy: iface_cast resolves the
 // broker through BrokerRegistration (the proxy registers itself), so only the
@@ -170,7 +170,7 @@ HWTEST_F(ObjectEditorClientTest, SubscribeSystemAbility_003, TestSize.Level1)
 
 /**
  * @tc.name SubscribeSystemAbility_004
- * @tc.desc Test concurrent SubscribeSystemAbility and UnsubscribeSystemAbility keep listener consistent (bug12)
+ * @tc.desc Test concurrent SubscribeSystemAbility and UnsubscribeSystemAbility keep listener consistent
  * @tc.type FUNC
  */
 HWTEST_F(ObjectEditorClientTest, SubscribeSystemAbility_004, TestSize.Level1)
@@ -184,8 +184,7 @@ HWTEST_F(ObjectEditorClientTest, SubscribeSystemAbility_004, TestSize.Level1)
     }
     // After the hammer, the listener state must follow single-threaded
     // operations deterministically: subscribe keeps it (mock returns ERR_OK),
-    // unsubscribe clears it. Pre-fix the two paths raced on the sptr without
-    // any common lock (bug12, CONC-20261008).
+    // unsubscribe clears it. Pre-fix the two paths raced on the sptr without any common lock.
     client_->SubscribeSystemAbility();
     EXPECT_NE(client_->saStatusListener_, nullptr);
     client_->UnsubscribeSystemAbility();
@@ -233,7 +232,7 @@ HWTEST_F(ObjectEditorClientTest, UnsubscribeSystemAbility_003, TestSize.Level1)
 
 /**
  * @tc.name UnsubscribeSystemAbility_004
- * @tc.desc Test concurrent SubscribeSystemAbility and SARegCleanUp keep listener consistent (bug12)
+ * @tc.desc Test concurrent SubscribeSystemAbility and SARegCleanUp keep listener consistent
  * @tc.type FUNC
  */
 HWTEST_F(ObjectEditorClientTest, UnsubscribeSystemAbility_004, TestSize.Level1)
@@ -423,7 +422,7 @@ HWTEST_F(ObjectEditorClientTest, LoadSystemAbilitySuccess_001, TestSize.Level1)
 
 /**
  * @tc.name LoadSystemAbilitySuccess_002
- * @tc.desc Test LoadSystemAbilitySuccess wakes all concurrent waiters (notify_all, bug11)
+ * @tc.desc Test LoadSystemAbilitySuccess wakes all concurrent waiters (notify_all)
  * @tc.type FUNC
  */
 HWTEST_F(ObjectEditorClientTest, LoadSystemAbilitySuccess_002, TestSize.Level1)
@@ -451,7 +450,7 @@ HWTEST_F(ObjectEditorClientTest, LoadSystemAbilitySuccess_002, TestSize.Level1)
 
 /**
  * @tc.name LoadSystemAbilitySuccess_003
- * @tc.desc Test concurrent LoadSystemAbilitySuccess and OnRemoteDied keep proxy state consistent (bug11)
+ * @tc.desc Test concurrent LoadSystemAbilitySuccess and OnRemoteDied keep proxy state consistent
  * @tc.type FUNC
  */
 HWTEST_F(ObjectEditorClientTest, LoadSystemAbilitySuccess_003, TestSize.Level1)
@@ -511,7 +510,7 @@ HWTEST_F(ObjectEditorClientTest, GetIObjectEditorManager_001, TestSize.Level1)
 
 /**
  * @tc.name GetIObjectEditorManager_002
- * @tc.desc Test GetIObjectEditorManager returns the proxy after an async load (bug11)
+ * @tc.desc Test GetIObjectEditorManager returns the proxy after an async load
  * @tc.type FUNC
  */
 HWTEST_F(ObjectEditorClientTest, GetIObjectEditorManager_002, TestSize.Level1)
@@ -536,7 +535,7 @@ HWTEST_F(ObjectEditorClientTest, GetIObjectEditorManager_002, TestSize.Level1)
     // The caller reached the load path...
     EXPECT_NE(GetCapturedLoadSystemAbilityCallback(), nullptr);
     // ...and woke up with the proxy already published: no deadlock on
-    // proxyMutex_ and no spurious nullptr (both would regress bug11's fix).
+    // proxyMutex_ and no spurious nullptr (both would regress fix).
     EXPECT_NE(result, nullptr);
     ResetCapturedLoadSystemAbilityCallback();
     ResetMockSystemAbilityManager();
@@ -544,7 +543,7 @@ HWTEST_F(ObjectEditorClientTest, GetIObjectEditorManager_002, TestSize.Level1)
 
 /**
  * @tc.name GetIObjectEditorManager_003
- * @tc.desc Test GetIObjectEditorManager races UnsubscribeSystemAbility without deadlock (bug12)
+ * @tc.desc Test GetIObjectEditorManager races UnsubscribeSystemAbility without deadlock
  * @tc.type FUNC
  */
 HWTEST_F(ObjectEditorClientTest, GetIObjectEditorManager_003, TestSize.Level1)

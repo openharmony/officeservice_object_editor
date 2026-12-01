@@ -448,6 +448,12 @@ private:
     StorageIO(const StorageIO &) = delete;
     StorageIO &operator=(const StorageIO &) = delete;
 
+    // StreamImpl holds ioMutex_ while it dereferences entry_ (a DirEntry
+    // inside dirtree_->entries_) so its reads stay symmetric with the
+    // ioMutex_-held DirEntry writers (ExtendEntry, DirTree create+delete,
+    // Flush serialization).
+    friend class StreamImpl;
+
     mutable std::recursive_mutex ioMutex_;
 };
 

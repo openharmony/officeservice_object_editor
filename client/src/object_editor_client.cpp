@@ -26,6 +26,7 @@
 #include "iobject_editor_extension.h"
 #include "object_editor_package.h"
 #include "object_editor_common.h"
+#include "object_editor_extension_death_recipient.h"
 #include "hisysevent.h"
 
 namespace OHOS {
@@ -56,7 +57,7 @@ IMPLEMENT_SINGLE_INSTANCE(ObjectEditorClient);
 void ObjectEditorClient::SubscribeSystemAbility()
 {
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::CLIENT, "in");
-    // saStatusListener_ is guarded by listenerMutex_ (bug12, CONC-20261008):
+    // saStatusListener_ is guarded by listenerMutex_:
     // the old code relied on the caller's proxyMutex_ here, while
     // UnsubscribeSystemAbility ran lock-free after SARegCleanUp had released
     // proxyMutex_, so the two paths raced on the sptr. The whole function
@@ -86,7 +87,7 @@ void ObjectEditorClient::SubscribeSystemAbility()
 void ObjectEditorClient::UnsubscribeSystemAbility()
 {
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::CLIENT, "in");
-    // saStatusListener_ is guarded by listenerMutex_ (bug12, CONC-20261008):
+    // saStatusListener_ is guarded by listenerMutex_:
     // this runs lock-free from SARegCleanUp after its proxyMutex_ scope ends,
     // and races the Subscribe path unless both take listenerMutex_.
     std::lock_guard<std::mutex> lock(listenerMutex_);
@@ -128,7 +129,7 @@ void ObjectEditorAbilityListener::OnRemoveSystemAbility(int32_t systemAbilityId,
 }
 
 // Requires the caller to hold proxyMutex_: it reads/writes oeSAProxy_ and
-// deathRecipient_ without taking any lock itself (bug11, CONC-20261008).
+// deathRecipient_ without taking any lock itself.
 sptr<IObjectEditorManager> ObjectEditorClient::GetObjectEditorProxy(const sptr<IRemoteObject> &object)
 {
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::CLIENT, "in");
@@ -158,7 +159,7 @@ sptr<IObjectEditorManager> ObjectEditorClient::GetIObjectEditorManager()
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::CLIENT, "in");
     // SubscribeSystemAbility locks listenerMutex_ itself; call it OUTSIDE the
     // proxyMutex_ scope so the two mutexes are never nested and proxyMutex_ is
-    // not held across the samgr subscribe call (bug12, CONC-20261008).
+    // not held across the samgr subscribe call.
     SubscribeSystemAbility();
     {
         std::lock_guard<std::mutex> lock(proxyMutex_);
@@ -167,8 +168,8 @@ sptr<IObjectEditorManager> ObjectEditorClient::GetIObjectEditorManager()
         }
     }
     // Do NOT hold proxyMutex_ across the samgr calls and the wait below:
-    // LoadSystemAbilitySuccess publishes the proxy under proxyMutex_
-    // (bug11, CONC-20261008), so a waiter holding proxyMutex_ would block the
+    // LoadSystemAbilitySuccess publishes the proxy under proxyMutex_,
+    // so a waiter holding proxyMutex_ would block the
     // load callback until LOAD_TIMEOUT_MS and then report a spurious failure.
     auto samgrProxy = SystemAbilityManagerClient::GetInstance().GetSystemAbilityManager();
     if (samgrProxy == nullptr) {
@@ -251,7 +252,7 @@ void ObjectEditorClient::LoadSystemAbilitySuccess(const sptr<IRemoteObject> &rem
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::CLIENT, "in");
     {
         // oeSAProxy_/deathRecipient_ are guarded by proxyMutex_, so the proxy
-        // must be published under proxyMutex_ (bug11, CONC-20261008: the old
+        // must be published under proxyMutex_: the old
         // code ran GetObjectEditorProxy under loadMutex_, racing with
         // OnRemoteDied/SARegCleanUp and tearing the sptr refcounts). Publishing
         // the proxy BEFORE loadState_ guarantees a waiter woken by loadState_
@@ -823,6 +824,45 @@ void ObjectEditorClient::RegisterCallback(struct ContentEmbed_ExtensionProxy *pr
 {
     std::lock_guard<std::mutex> lock(callbackMutex_);
     callbackRegistry_[proxy] = callback;
+}
+
+std::shared_ptr<ExtensionDeathCtx> ObjectEditorClient::GetOrCreateExtensionDeathCtx(
+    struct ContentEmbed_ExtensionProxy *proxy)
+{
+    std::lock_guard<std::mutex> lock(extensionDeathCtxMutex_);
+    auto &ctx = extensionDeathCtxRegistry_[proxy];
+    if (ctx == nullptr) {
+        ctx = std::make_shared<ExtensionDeathCtx>();
+    }
+    return ctx;
+}
+
+bool ObjectEditorClient::PrepareExtensionDeathCtxForDestroy(struct ContentEmbed_ExtensionProxy *proxy)
+{
+    std::lock_guard<std::mutex> lock(extensionDeathCtxMutex_);
+    auto it = extensionDeathCtxRegistry_.find(proxy);
+    if (it == extensionDeathCtxRegistry_.end()) {
+        // no death recipient ever registered for this proxy, safe to destroy
+        return true;
+    }
+    if (it->second == nullptr) {
+        extensionDeathCtxRegistry_.erase(it);
+        return true;
+    }
+    {
+        // One-way nesting: extensionDeathCtxMutex_ -> ctx->mutex.
+        // OnRemoteDied takes only ctx->mutex, so no reverse order exists.
+        std::lock_guard<std::mutex> ctxLock(it->second->mutex);
+        if (it->second->dispatchCount > 0) {
+            // a death dispatch is running with a live proxy snapshot,
+            // cannot destroy now (mirrors PrepareForDestroy's rejection)
+            return false;
+        }
+        it->second->invalidated = true;
+    }
+    extensionDeathCtxRegistry_.erase(it);
+    // safe to destroy
+    return true;
 }
 
 void ObjectEditorClient::SARegCleanUp()

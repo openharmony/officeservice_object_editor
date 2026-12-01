@@ -625,8 +625,7 @@ ErrCode ObjectEditorExtension::CreateObject(std::unique_ptr<ObjectEditorDocument
     // lock-free gap between its two checks in which a concurrent
     // Close(documentId) could erase the entry and fire onDetach; the second
     // check then passed, this call re-inserted and fired onAttach after
-    // that onDetach, breaking the "close means gone" ordering
-    // (bug10, CONC-20261008).
+    // that onDetach, breaking the "close means gone" ordering.
     auto object = std::make_shared<struct ContentEmbed_Object>();
     if (object == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::EXTENSION, "create object failed");

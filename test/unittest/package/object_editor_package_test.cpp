@@ -671,7 +671,8 @@ HWTEST_F(ObjectEditorPackageTest, Initial_009, TestSize.Level1)
     std::string capturedNativeFileUri;
     std::string capturedTmpFileUri;
     EXPECT_CALL(*mockClientCb_, OnUpdate(_)).WillOnce(
-        Invoke([&](std::unique_ptr<ObjectEditorDocument> &newDocument) {
+        Invoke([&capturedOEid, &capturedDocumentId, &capturedNativeFileUri, &capturedTmpFileUri](
+            std::unique_ptr<ObjectEditorDocument> &newDocument) {
             capturedOEid = newDocument->GetOEid();
             capturedDocumentId = newDocument->GetDocumentId();
             capturedNativeFileUri = newDocument->GetNativeFileUri().value_or("");
@@ -704,7 +705,8 @@ HWTEST_F(ObjectEditorPackageTest, Initial_010, TestSize.Level1)
     std::string capturedNativeFileUri;
     std::string capturedTmpFileUri;
     EXPECT_CALL(*mockClientCb_, OnUpdate(_)).WillOnce(
-        Invoke([&](std::unique_ptr<ObjectEditorDocument> &newDocument) {
+        Invoke([&capturedDocumentId, &capturedNativeFileUri, &capturedTmpFileUri](
+            std::unique_ptr<ObjectEditorDocument> &newDocument) {
             capturedDocumentId = newDocument->GetDocumentId();
             capturedNativeFileUri = newDocument->GetNativeFileUri().value_or("");
             capturedTmpFileUri = newDocument->GetTmpFileUri().value_or("");

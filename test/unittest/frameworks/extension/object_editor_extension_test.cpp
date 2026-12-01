@@ -63,7 +63,7 @@ void ObjectEditorExtensionTest::TearDown()
 }
 
 namespace {
-// Test constants for bug10 (CONC-20261008) regression tests: CreateObject's
+// Test constants for regression tests: CreateObject's
 // map check + insert must be one critical section so a concurrent Close on
 // the same documentId can never interleave between them.
 // Must match the file-local OESA_UID in object_editor_extension.cpp.
@@ -429,7 +429,7 @@ HWTEST_F(ObjectEditorExtensionTest, CreateObject_002, TestSize.Level1)
 
 /**
  * @tc.name CreateObject_003
- * @tc.desc Test create-close-recreate lifecycle of one documentId (bug10 core flow)
+ * @tc.desc Test create-close-recreate lifecycle of one documentId
  * @tc.type FUNC
  */
 HWTEST_F(ObjectEditorExtensionTest, CreateObject_003, TestSize.Level1)
@@ -450,7 +450,7 @@ HWTEST_F(ObjectEditorExtensionTest, CreateObject_003, TestSize.Level1)
     EXPECT_TRUE(isAllObjectsRemoved);
     EXPECT_EQ(g_detachCount, 1);
     // After Close, creating the same documentId again must succeed with a
-    // fresh attach; before the bug10 fix a Close racing the second create
+    // fresh attach; before the fix a Close racing the second create
     // could fire onDetach after that onAttach.
     ret = extension_->CreateObject(MakeDocument(documentId), clientCb, TEST_CALLER_TOKEN_ID);
     EXPECT_EQ(ret, ObjectorEditorExtensionErrCode::EXTENSION_OK);
@@ -486,7 +486,7 @@ HWTEST_F(ObjectEditorExtensionTest, CreateObject_004, TestSize.Level1)
 
 /**
  * @tc.name CreateObject_005
- * @tc.desc Stress concurrent CreateObject and Close on one documentId (bug10)
+ * @tc.desc Stress concurrent CreateObject and Close on one documentId
  * @tc.type FUNC
  */
 HWTEST_F(ObjectEditorExtensionTest, CreateObject_005, TestSize.Level1)
@@ -518,7 +518,7 @@ HWTEST_F(ObjectEditorExtensionTest, CreateObject_005, TestSize.Level1)
     EXPECT_EQ(g_attachCount, okCount.load());
     // onDetach may only fire for an object that was inserted (and therefore
     // attached): an object detached more times than attached would mean an
-    // erase won a race against the create that owns the map entry (bug10).
+    // erase won a race against the create that owns the map entry.
     for (const auto &entry : g_detachPerObject) {
         auto iter = g_attachPerObject.find(entry.first);
         ASSERT_NE(iter, g_attachPerObject.end());

@@ -691,5 +691,131 @@ HWTEST_F(StreamTest, StreamConcurrentDeleteDuringRead_001, TestSize.Level1)
     EXPECT_FALSE(fresh->Fail());
 }
 
+/**
+ * @tc.name StreamConcurrentReadWriteSameEntry_001
+ * @tc.desc Test a reader Stream while a second Stream (reuse=false, same DirEntry) grows it via Write:
+ *           every read of the stable prefix must stay byte-identical and the final size must match the bytes
+ *           written (pre-fix readers read entry_->Size()/Start() without ioMutex_, racing
+ *           ExtendEntry's writes to the same fields - a torn snapshot reads the wrong block chain)
+ * @tc.type FUNC
+ */
+HWTEST_F(StreamTest, StreamConcurrentReadWriteSameEntry_001, TestSize.Level1)
+{
+    Storage storage(std::string(CONC_OEID), CfbVersion::V4);
+    Stream *base = storage.GetStream("/test_same_entry", true, true);
+    ASSERT_NE(base, nullptr);
+    constexpr uint32_t prefixLen = 512;
+    std::vector<Byte> prefix(prefixLen);
+    for (uint32_t i = 0; i < prefixLen; ++i) {
+        prefix[i] = static_cast<Byte>(i % 251U);
+    }
+    ASSERT_EQ(base->Tell(), 0);
+    WriteChunk(base, prefix);
+
+    // Two independent streams on one DirEntry: the writer's ExtendEntry
+    // mutates size_/start_ under ioMutex_ (crossing the 4096 threshold
+    // converts the entry from mini to big blocks, which rewrites start_),
+    // while the reader snapshots the pair under the same lock.
+    Stream *reader = storage.GetStream("/test_same_entry", false, false);
+    Stream *writer = storage.GetStream("/test_same_entry", false, false);
+    ASSERT_NE(reader, nullptr);
+    ASSERT_NE(writer, nullptr);
+    writer->Seek(static_cast<StreamPos>(prefixLen));
+
+    std::atomic<bool> dataCorrupted = {false};
+    std::atomic<bool> writeFailed = {false};
+    auto readerLoop = [reader, &prefix, &dataCorrupted]() {
+        std::vector<Byte> readBuf(prefixLen, 0);
+        for (int i = 0; i < CONC_ROUNDS; ++i) {
+            reader->Seek(0);
+            const std::streamsize got = reader->Read(readBuf.data(), prefixLen);
+            if (got != static_cast<std::streamsize>(prefixLen) ||
+                memcmp(readBuf.data(), prefix.data(), prefixLen) != 0) {
+                dataCorrupted.store(true);
+                return;
+            }
+        }
+    };
+    auto writerLoop = [writer, &writeFailed]() {
+        std::vector<Byte> chunk(CONC_CHUNK, 0xA5);
+        for (int i = 0; i < CONC_ROUNDS; ++i) {
+            const StreamPos before = writer->Tell();
+            writer->Write(chunk.data(), static_cast<uint32_t>(chunk.size()));
+            if (writer->Tell() != before + static_cast<StreamPos>(chunk.size())) {
+                writeFailed.store(true);
+                return;
+            }
+        }
+    };
+    std::thread readThread(readerLoop);
+    std::thread writeThread(writerLoop);
+    readThread.join();
+    writeThread.join();
+    EXPECT_FALSE(reader->Fail());
+    EXPECT_FALSE(writer->Fail());
+    // The entry only ever grows and only the writer writes: the final size is
+    // deterministic; a torn (Size, Start) snapshot would desynchronize it.
+    EXPECT_EQ(writer->Size(), static_cast<StreamPos>(prefixLen) +
+        static_cast<StreamPos>(CONC_CHUNK) * static_cast<StreamPos>(CONC_ROUNDS));
+}
+
+/**
+ * @tc.name StreamConcurrentCreateChurnDuringRead_001
+ * @tc.desc Test reads on a stable stream while another thread creates and deletes entries (entries_ push_back
+ *           growth plus ReuseOrAppendSlot slot-reuse assignment under ioMutex_): the reads must stay
+ *           byte-identical (the report's T1/T2 window)
+ * @tc.type FUNC
+ */
+HWTEST_F(StreamTest, StreamConcurrentCreateChurnDuringRead_001, TestSize.Level1)
+{
+    Storage storage(std::string(CONC_OEID), CfbVersion::V4);
+    Stream *watched = storage.GetStream("/test_churn_watched", true, true);
+    ASSERT_NE(watched, nullptr);
+    std::vector<Byte> chunk(CONC_CHUNK, 0x3C);
+    WriteChunk(watched, chunk);
+
+    std::atomic<bool> dataCorrupted = {false};
+    std::atomic<bool> churnFailed = {false};
+    auto readerLoop = [watched, &chunk, &dataCorrupted]() {
+        std::vector<Byte> readBuf(CONC_CHUNK, 0);
+        for (int i = 0; i < CONC_ROUNDS; ++i) {
+            watched->Seek(0);
+            const std::streamsize got = watched->Read(readBuf.data(),
+                static_cast<std::streamsize>(CONC_CHUNK));
+            if (got != static_cast<std::streamsize>(CONC_CHUNK) ||
+                memcmp(readBuf.data(), chunk.data(), CONC_CHUNK) != 0) {
+                dataCorrupted.store(true);
+                return;
+            }
+        }
+    };
+    auto churnLoop = [&storage, &churnFailed]() {
+        std::vector<Byte> data(CONC_CHUNK, 0x7E);
+        for (int i = 0; i < CONC_ROUNDS; ++i) {
+            const std::string name = "/test_churn_" + std::to_string(i);
+            Stream *transient = storage.GetStream(name, true);
+            if (transient == nullptr) {
+                churnFailed.store(true);
+                return;
+            }
+            transient->Write(data.data(), static_cast<uint32_t>(data.size()));
+            if (i % 2 == 0 && !storage.DeleteEntry(name)) {
+                churnFailed.store(true);
+                return;
+            }
+        }
+    };
+    std::thread readThread(readerLoop);
+    std::thread churnThread(churnLoop);
+    readThread.join();
+    churnThread.join();
+
+    EXPECT_FALSE(dataCorrupted.load());
+    EXPECT_FALSE(churnFailed.load());
+    EXPECT_FALSE(watched->Fail());
+    EXPECT_FALSE(watched->IsClosed());
+    EXPECT_EQ(watched->Size(), static_cast<StreamPos>(CONC_CHUNK));
+}
+
 } // namespace ObjectEditor
 } // namespace OHOS

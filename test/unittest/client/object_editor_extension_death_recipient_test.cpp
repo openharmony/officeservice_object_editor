@@ -13,8 +13,11 @@
  * limitations under the License.
  */
 
+#include <atomic>
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include <memory>
+#include <thread>
 #include "object_editor_extension_death_recipient.h"
 #include "mock_object_editor_service.h"
 #include "mock_object_editor_client.h"
@@ -98,6 +101,12 @@ void ObjectEditorExtensionDeathRecipientTest::SetUp()
 
 void ObjectEditorExtensionDeathRecipientTest::TearDown()
 {
+    // Drop any registry entry the test created for this proxy before the
+    // pointer is freed: keeps the client singleton clean across
+    // tests and prevents a recycled address from hitting a stale ctx.
+    if (proxy_ != nullptr) {
+        ObjectEditorClient::GetInstance().PrepareExtensionDeathCtxForDestroy(proxy_);
+    }
     if (proxy_ != nullptr) {
         if (proxy_->objectEditorService != nullptr) {
             proxy_->objectEditorService = nullptr;
@@ -241,6 +250,67 @@ HWTEST_F(ObjectEditorExtensionDeathRecipientTest, OnRemoteDied_007, TestSize.Lev
     const wptr<IRemoteObject> remote = sptr<MockIRemoteObject>::MakeSptr();
     recipient_->OnRemoteDied(remote);
     EXPECT_EQ(gLastError, CE_ERR_OK);
+}
+
+/**
+ * @tc.name OnRemoteDied_008
+ * @tc.desc Test OnRemoteDied bails out after the destroy path invalidated the shared ctx
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorExtensionDeathRecipientTest, OnRemoteDied_008, TestSize.Level1)
+{
+    auto ctx = ObjectEditorClient::GetInstance().GetOrCreateExtensionDeathCtx(proxy_);
+    recipient_ = std::make_unique<ObjectEditorExtensionDeathRecipient>(proxy_, ctx);
+    proxy_->objectEditorService = nullptr;
+    proxy_->onErrorFunc = MockErrorFunc;
+    ASSERT_TRUE(ObjectEditorClient::GetInstance().PrepareExtensionDeathCtxForDestroy(proxy_));
+    const wptr<IRemoteObject> remote = nullptr;
+    recipient_->OnRemoteDied(remote);
+    EXPECT_EQ(gLastError, CE_ERR_OK);
+}
+
+/**
+ * @tc.name PrepareExtensionDeathCtxForDestroy_001
+ * @tc.desc Test PrepareExtensionDeathCtxForDestroy on a proxy that never registered a death recipient
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorExtensionDeathRecipientTest, PrepareExtensionDeathCtxForDestroy_001, TestSize.Level1)
+{
+    EXPECT_TRUE(ObjectEditorClient::GetInstance().PrepareExtensionDeathCtxForDestroy(proxy_));
+}
+
+/**
+ * @tc.name PrepareExtensionDeathCtxForDestroy_003
+ * @tc.desc 200-round stress of concurrent OnRemoteDied dispatches against destroy preparation
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorExtensionDeathRecipientTest, PrepareExtensionDeathCtxForDestroy_003, TestSize.Level1)
+{
+    constexpr int stressRounds = 200;
+    for (int i = 0; i < stressRounds; ++i) {
+        auto ctx = ObjectEditorClient::GetInstance().GetOrCreateExtensionDeathCtx(proxy_);
+        recipient_ = std::make_unique<ObjectEditorExtensionDeathRecipient>(proxy_, ctx);
+        proxy_->objectEditorService = nullptr;
+        proxy_->onErrorFunc = MockErrorFunc;
+        gLastError = CE_ERR_OK;
+        std::thread deathThread([this]() {
+            const wptr<IRemoteObject> remote = nullptr;
+            recipient_->OnRemoteDied(remote);
+        });
+        std::thread prepareThread([this]() {
+            // Mirrors the destroy path: refuse while dispatching, retry after.
+            while (!ObjectEditorClient::GetInstance().PrepareExtensionDeathCtxForDestroy(proxy_)) {
+            }
+        });
+        deathThread.join();
+        prepareThread.join();
+        // Either interleave is valid: the dispatch delivered the callback, or
+        // bailed out after the ctx was invalidated. Either way the dispatch
+        // count is back to zero once both threads are joined.
+        EXPECT_TRUE(gLastError == CE_ERR_OK || gLastError == CE_ERR_EXTENSION_ABNORMAL_EXIT);
+        std::lock_guard<std::mutex> lock(ctx->mutex);
+        EXPECT_EQ(ctx->dispatchCount, 0U);
+    }
 }
 
 } // namespace ObjectEditor

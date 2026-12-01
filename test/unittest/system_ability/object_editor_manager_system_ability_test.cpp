@@ -15,6 +15,9 @@
 
 #include <chrono>
 #include <fstream>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <cJSON.h>
@@ -23,6 +26,7 @@
 #include "mock_i_remote_object.h"
 #include "mock_object_editor_client_callback.h"
 #include "stub.h"
+#include "accesstoken_kit.h"
 #include "object_editor_permission_utils.h"
 #define protected public
 #define private public
@@ -45,6 +49,92 @@ bool MockCheckCallingPermissionTrue(const std::string &)
 ObjectEditorManagerErrCode MockCheckIsAllowStartExtensionOk()
 {
     return ObjectEditorManagerErrCode::SA_CHECK_START_EXTENSION_OK;
+}
+
+// Captured observers of the mocked ConnectAbilityWithIndirectCallerInfo: one
+// entry per ObjectEditorConnection that actually reached the connect step.
+// The count is the regression signal: with the connectMutex_ fix a concurrent
+// request for the same extension must reuse the first connection and never
+// reach the connect step itself.
+static std::vector<sptr<AAFwk::IAbilityConnection>> gConnectObservers;
+static std::mutex g_connectObserversMutex;
+constexpr int32_t OBSERVER_WAIT_MS = 2000;
+constexpr int32_t RIVAL_WAIT_MS = 500;
+constexpr int32_t POLL_INTERVAL_MS = 5;
+constexpr int32_t STRESS_ROUNDS = 200;
+
+// Replaces AccessTokenKit::GetHapTokenInfo: a valid caller bundle name so
+// ConnectObjectEditorExtAbility gets past GetCallerBundleName.
+static int MockGetHapTokenInfoForConnect(uint32_t tokenId,
+    Security::AccessToken::HapTokenInfo &hapTokenInfo)
+{
+    (void)tokenId;
+    hapTokenInfo.bundleName = "test_client";
+    return 0;
+}
+
+// Replaces AbilityManagerClient::ConnectAbilityWithIndirectCallerInfo
+// (non-virtual, cross-DSO call from libcontent_embed_service.so, so the
+// Stub patch cannot be inlined away). ABI-compatible free function: the
+// leading client parameter occupies the member call's this register.
+static ErrCode MockConnectAbilityCaptureObserver(AAFwk::AbilityManagerClient *client,
+    const AAFwk::Want &want, sptr<AAFwk::IAbilityConnection> connect,
+    sptr<IRemoteObject> callerToken, int32_t userId,
+    AppExecFwk::ExtensionAbilityType extensionType,
+    std::shared_ptr<AAFwk::IndirectCallerInfo> indirectCallerInfo)
+{
+    (void)client;
+    (void)want;
+    (void)callerToken;
+    (void)userId;
+    (void)extensionType;
+    (void)indirectCallerInfo;
+    {
+        std::lock_guard<std::mutex> lock(g_connectObserversMutex);
+        gConnectObservers.push_back(connect);
+    }
+    return ERR_OK;
+}
+
+static bool WaitForObservers(size_t expected, int32_t timeoutMs)
+{
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard<std::mutex> lock(g_connectObserversMutex);
+            if (gConnectObservers.size() >= expected) {
+                return true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(POLL_INTERVAL_MS));
+    }
+    return false;
+}
+
+// Delivers the asynchronous connect result the real AAMS would send on a
+// binder thread, releasing the waiting DoConnect of every captured
+// connection with the same mock remote (AAFwk reuses one remote for the
+// same extension, which is what makes the pre-fix map insert collide).
+static void DeliverConnectDone(const sptr<IRemoteObject> &remote)
+{
+    std::vector<sptr<AAFwk::IAbilityConnection>> observers;
+    {
+        std::lock_guard<std::mutex> lock(g_connectObserversMutex);
+        observers = gConnectObservers;
+    }
+    AppExecFwk::ElementName element;
+    for (auto &observer : observers) {
+        observer->OnAbilityConnectDone(element, remote, ERR_OK);
+    }
+}
+
+// Drops the map entry and the observer reference so the connection (and its
+// timer thread, joined by the destructor) is fully released between tests.
+static void ReleaseConnectObservers(const sptr<IRemoteObject> &remote)
+{
+    ObjectEditorManagerSystemAbility::connectionMap_.erase(remote);
+    std::lock_guard<std::mutex> lock(g_connectObserversMutex);
+    gConnectObservers.clear();
 }
 }
 
@@ -1526,6 +1616,119 @@ HWTEST_F(ObjectEditorManagerSystemAbilityTest, ConnectObjectEditorExtAbility_002
     bool ret = sa_->ConnectObjectEditorExtAbility(format, remoteObject, isExceed);
     EXPECT_FALSE(ret);
     EXPECT_FALSE(isExceed);
+}
+
+/**
+ * @tc.name ConnectObjectEditorExtAbilityConcurrent_001
+ * @tc.desc Test two concurrent connects for the same extension create exactly one connection entry
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorManagerSystemAbilityTest, ConnectObjectEditorExtAbilityConcurrent_001, TestSize.Level1)
+{
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
+    gConnectObservers.clear();
+    Stub stub;
+    stub.set(ADDR(&Security::AccessToken::AccessTokenKit::GetHapTokenInfo), MockGetHapTokenInfoForConnect);
+    stub.set(ADDR(&AAFwk::AbilityManagerClient::ConnectAbilityWithIndirectCallerInfo),
+        MockConnectAbilityCaptureObserver);
+    const sptr<IRemoteObject> mockRemote = sptr<MockIRemoteObject>::MakeSptr();
+    auto formatA = std::make_unique<ObjectEditorFormat>();
+    formatA->bundleName = "test_bundle";
+    formatA->moduleName = "test_module";
+    formatA->abilityName = "test_ability";
+    auto formatB = std::make_unique<ObjectEditorFormat>();
+    formatB->bundleName = "test_bundle";
+    formatB->moduleName = "test_module";
+    formatB->abilityName = "test_ability";
+    sptr<IRemoteObject> remoteA;
+    sptr<IRemoteObject> remoteB;
+    bool isExceedA = false;
+    bool isExceedB = false;
+    bool retA = false;
+    bool retB = false;
+    std::thread threadA([this, &retA, &formatA, &remoteA, &isExceedA]() {
+        retA = sa_->ConnectObjectEditorExtAbility(formatA, remoteA, isExceedA);
+    });
+    // Thread A reached the mocked connect and blocks in DoConnect's wait.
+    bool aReached = WaitForObservers(1, OBSERVER_WAIT_MS);
+    std::thread threadB([this, &retB, &formatB, &remoteB, &isExceedB]() {
+        retB = sa_->ConnectObjectEditorExtAbility(formatB, remoteB, isExceedB);
+    });
+    // Pre-fix, thread B slips through the unlocked check-insert window and
+    // reaches its own connect; post-fix it blocks on connectMutex_ and this
+    // wait times out (threads are joined before any assertion below).
+    if (aReached) {
+        (void)WaitForObservers(2, RIVAL_WAIT_MS);
+    }
+    DeliverConnectDone(mockRemote);
+    threadA.join();
+    threadB.join();
+    EXPECT_TRUE(aReached);
+    EXPECT_EQ(gConnectObservers.size(), 1U);
+    EXPECT_TRUE(retA);
+    EXPECT_TRUE(retB);
+    EXPECT_EQ(remoteA.GetRefPtr(), mockRemote.GetRefPtr());
+    EXPECT_EQ(remoteB.GetRefPtr(), mockRemote.GetRefPtr());
+    EXPECT_EQ(ObjectEditorManagerSystemAbility::connectionMap_.size(), 1U);
+    auto entry = ObjectEditorManagerSystemAbility::connectionMap_.find(mockRemote);
+    ASSERT_NE(entry, ObjectEditorManagerSystemAbility::connectionMap_.end());
+    EXPECT_EQ(entry->second.GetRefPtr(),
+        static_cast<ObjectEditorConnection *>(gConnectObservers[0].GetRefPtr()));
+    ReleaseConnectObservers(mockRemote);
+}
+
+/**
+ * @tc.name ConnectObjectEditorExtAbilityConcurrent_003
+ * @tc.desc 200-round stress of concurrent connects against the same extension:
+ *          every round must end with exactly one connection and one map entry
+ * @tc.type FUNC
+ */
+HWTEST_F(ObjectEditorManagerSystemAbilityTest, ConnectObjectEditorExtAbilityConcurrent_003, TestSize.Level1)
+{
+    Stub stub;
+    stub.set(ADDR(&Security::AccessToken::AccessTokenKit::GetHapTokenInfo), MockGetHapTokenInfoForConnect);
+    stub.set(ADDR(&AAFwk::AbilityManagerClient::ConnectAbilityWithIndirectCallerInfo),
+        MockConnectAbilityCaptureObserver);
+    const sptr<IRemoteObject> mockRemote = sptr<MockIRemoteObject>::MakeSptr();
+    for (int32_t round = 0; round < STRESS_ROUNDS; ++round) {
+        ObjectEditorManagerSystemAbility::connectionMap_.clear();
+        gConnectObservers.clear();
+        auto formatA = std::make_unique<ObjectEditorFormat>();
+        formatA->bundleName = "test_bundle";
+        formatA->moduleName = "test_module";
+        formatA->abilityName = "test_ability";
+        auto formatB = std::make_unique<ObjectEditorFormat>();
+        formatB->bundleName = "test_bundle";
+        formatB->moduleName = "test_module";
+        formatB->abilityName = "test_ability";
+        sptr<IRemoteObject> remoteA;
+        sptr<IRemoteObject> remoteB;
+        bool isExceedA = false;
+        bool isExceedB = false;
+        bool retA = false;
+        bool retB = false;
+        std::thread threadA([this, &retA, &formatA, &remoteA, &isExceedA]() {
+            retA = sa_->ConnectObjectEditorExtAbility(formatA, remoteA, isExceedA);
+        });
+        bool aReached = WaitForObservers(1, OBSERVER_WAIT_MS);
+        std::thread threadB([this, &retB, &formatB, &remoteB, &isExceedB]() {
+            retB = sa_->ConnectObjectEditorExtAbility(formatB, remoteB, isExceedB);
+        });
+        if (aReached) {
+            // A short window lets the scheduler try to interleave B through
+            // the (pre-fix) unlocked check-insert gap.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        DeliverConnectDone(mockRemote);
+        threadA.join();
+        threadB.join();
+        if (!aReached) {
+            break;
+        }
+        EXPECT_EQ(gConnectObservers.size(), 1U);
+        EXPECT_EQ(ObjectEditorManagerSystemAbility::connectionMap_.size(), 1U);
+        ReleaseConnectObservers(mockRemote);
+    }
 }
 
 /**

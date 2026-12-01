@@ -133,8 +133,15 @@ ContentEmbed_ErrorCode RegisterExtensionDeathRecipient(ContentEmbed_ExtensionPro
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "Service pointer is null");
         return CE_ERR_PARAM_INVALID;
     }
+    // all recipients created for this proxy share
+    // one ctx registered in ObjectEditorClient, so DestroyExtensionProxy can
+    // still coordinate with an in-flight OnRemoteDied after StopWork cleared
+    // proxy->deathRecipient or a re-registration replaced the recipient. A
+    // registry entry left behind by a failed registration below is harmless:
+    // it is invalidated and erased by PrepareExtensionDeathCtxForDestroy.
+    auto deathCtx = ObjectEditorClient::GetInstance().GetOrCreateExtensionDeathCtx(proxy);
     auto extensionDeathRecipient = OHOS::sptr<OHOS::IRemoteObject::DeathRecipient>(
-        new (std::nothrow) ObjectEditorExtensionDeathRecipient(proxy));
+        new (std::nothrow) ObjectEditorExtensionDeathRecipient(proxy, deathCtx));
     if (extensionDeathRecipient == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "Memory allocation failed");
         return CE_ERR_NULL_POINTER;
@@ -492,6 +499,16 @@ ContentEmbed_ErrorCode OH_ContentEmbed_DestroyExtensionProxy(ContentEmbed_Extens
     }
     if (proxy == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "proxy is null");
+        return CE_ERR_PARAM_INVALID;
+    }
+    // refuse the destroy while an extension death
+    // callback is in flight and invalidate the shared ctx so later dispatches
+    // bail out before touching the proxy. RemoveDeathRecipient below does not
+    // join an already-running OnRemoteDied, so without this check the callback
+    // would deref the memory freed by delete below. Checked before
+    // PrepareForDestroy because a rejection must leave no side effects.
+    if (!ObjectEditorClient::GetInstance().PrepareExtensionDeathCtxForDestroy(proxy)) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT, "extension death callback in flight, cannot destroy now");
         return CE_ERR_PARAM_INVALID;
     }
     // Atomically check callback's IsDispatching() and clear proxy_ under
