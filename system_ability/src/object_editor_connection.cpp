@@ -129,12 +129,21 @@ void ObjectEditorConnection::RegisterConnectionStatusCallback(
 
 void ObjectEditorConnection::ResetStopExtensionTimer()
 {
+    // The CAS claim -> join of the previous timer thread -> move assignment
+    // of timerThread_ is one transaction under mutexTimerRunning_: a
+    // concurrent reset must not observe the intermediate state, otherwise
+    // two callers join/move the same std::thread object (double join ->
+    // std::terminate). The joined thread takes no lock on its exit path.
+    std::lock_guard<std::mutex> resetLock(mutexTimerRunning_);
     bool expected = false;
     if (timerRunning_.compare_exchange_strong(expected, true)) {
         if (timerThread_.joinable()) {
             timerStopFlag_.store(true);
             {
-                std::unique_lock<std::mutex> lock(mutexTimerRunning_);
+                // Store the predicate under cvTimer_'s own mutex, same as the
+                // else branch: pairing it with mutexTimerRunning_ allowed a
+                // lost wake-up that stalled the join until the 20s timeout.
+                std::unique_lock<std::mutex> lock(mutexTimer_);
                 timerNotify_.store(true);
                 cvTimer_.notify_one();
             }
@@ -280,6 +289,9 @@ ObjectEditorManagerErrCode ObjectEditorConnection::DoConnect(
 ObjectEditorConnection::~ObjectEditorConnection()
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::SA, "%{public}s", extensionBundleName_.c_str());
+    // Same transaction mutex as ResetStopExtensionTimer: this join must not
+    // interleave with a concurrent reset's join/move on timerThread_.
+    std::lock_guard<std::mutex> resetLock(mutexTimerRunning_);
     if (timerThread_.joinable()) {
         timerStopFlag_.store(true);
         {
