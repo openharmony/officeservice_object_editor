@@ -1230,6 +1230,19 @@ void StorageIO::ListEntries(std::vector<const DirEntry *> &result) const
     dirtree_->ListDirectory(result);
 }
 
+bool StorageIO::ListEntriesAt(const std::string &path, std::vector<const DirEntry *> &result) const
+{
+    // Held for the whole resolve+list so a concurrent EnterDirectory (which
+    // takes ioMutex_ while writing current_) cannot interleave; the lookup
+    // itself never reads or writes current_.
+    std::lock_guard<std::recursive_mutex> lock(ioMutex_);
+    if (!dirtree_) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "dirtree is null");
+        return false;
+    }
+    return dirtree_->ListEntriesAt(path, result);
+}
+
 DirEntry *StorageIO::Entry(const std::string &path, bool create)
 {
     std::lock_guard<std::recursive_mutex> lock(ioMutex_);

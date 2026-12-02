@@ -45,6 +45,24 @@ private:
     FileWatcher& operator=(const FileWatcher&) = delete;
 
     static void* ThreadFuncStatic(void* arg);
+    // Claims the watcher-thread join task under mutex_: resets watchThread_/
+    // threadCreated_ exactly once so concurrent Stop()/Start() cannot
+    // double-join. Returns the tid to join (0 = nothing to join). The caller
+    // must pthread_join OUTSIDE mutex_.
+    pthread_t ClaimJoinTask();
+    // Creates the inotify fd, tags it for fdsan, and attaches the watch on
+    // filepath_. Caller must hold mutex_. On failure the fd is closed and
+    // inotifyFd_ reset to -1, leaving any thread residue claimable by a later
+    // Stop()/Start().
+    bool SetupWatchFd();
+    // Creates and publishes the watcher thread in one mutex_ critical
+    // section, after the stale thread (if any) has been joined outside the
+    // lock by Start(). Re-arms running_ only inside this critical section —
+    // never before the claimed stale thread is dead — and publishes
+    // threadCreated_ strictly after a successful pthread_create so Stop()
+    // can never observe it true with an uninitialized watchThread_. Must be
+    // called with the starting_ latch held and outside mutex_.
+    bool LaunchWatchThread();
     void CleanupResources();
     void WatchLoop();
     bool WaitForEvent();
@@ -58,6 +76,13 @@ private:
     pthread_t watchThread_ = 0;
     std::atomic<bool> running_ {false};
     std::atomic<bool> threadCreated_ {false};
+    // Single-flight latch held for the whole Start() sequence (fd setup ->
+    // residue claim -> stale join -> thread create). It keeps a concurrent
+    // Start() from re-arming running_ while a claimed stale thread is still
+    // alive: that thread exits only by observing running_ == false at its
+    // loop check, so an early re-arm would make it unkillable and hang
+    // Start()'s join forever.
+    std::atomic<bool> starting_ {false};
     std::recursive_mutex mutex_;
 };
 } // namespace ObjectEditor

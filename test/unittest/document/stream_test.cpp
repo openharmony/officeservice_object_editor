@@ -74,7 +74,7 @@ HWTEST_F(StreamTest, StreamImplNullPath_001, TestSize.Level1)
  */
 HWTEST_F(StreamTest, StreamSize_001, TestSize.Level1)
 {
-    Stream *stream = storage_->GetStream("/Root Entry", false);
+    auto stream = storage_->GetStream("/Root Entry", false);
     if (stream != nullptr) {
         EXPECT_GT(stream->Size(), 0);
     }
@@ -87,7 +87,7 @@ HWTEST_F(StreamTest, StreamSize_001, TestSize.Level1)
  */
 HWTEST_F(StreamTest, StreamTell_001, TestSize.Level1)
 {
-    Stream *stream = storage_->GetStream("/Root Entry", false);
+    auto stream = storage_->GetStream("/Root Entry", false);
     if (stream != nullptr) {
         EXPECT_EQ(stream->Tell(), 0);
     }
@@ -100,7 +100,7 @@ HWTEST_F(StreamTest, StreamTell_001, TestSize.Level1)
  */
 HWTEST_F(StreamTest, StreamEof_001, TestSize.Level1)
 {
-    Stream *stream = storage_->GetStream("/Root Entry", false);
+    auto stream = storage_->GetStream("/Root Entry", false);
     if (stream != nullptr) {
         EXPECT_FALSE(stream->Eof());
     }
@@ -113,7 +113,7 @@ HWTEST_F(StreamTest, StreamEof_001, TestSize.Level1)
  */
 HWTEST_F(StreamTest, StreamFail_001, TestSize.Level1)
 {
-    Stream *stream = storage_->GetStream("/Root Entry", false);
+    auto stream = storage_->GetStream("/Root Entry", false);
     if (stream != nullptr) {
         EXPECT_FALSE(stream->Fail());
     }
@@ -126,7 +126,7 @@ HWTEST_F(StreamTest, StreamFail_001, TestSize.Level1)
  */
 HWTEST_F(StreamTest, StreamPath_001, TestSize.Level1)
 {
-    Stream *stream = storage_->GetStream("/Root Entry", false);
+    auto stream = storage_->GetStream("/Root Entry", false);
     if (stream != nullptr) {
         EXPECT_EQ(stream->Path(), "/Root Entry");
     }
@@ -139,7 +139,7 @@ HWTEST_F(StreamTest, StreamPath_001, TestSize.Level1)
  */
 HWTEST_F(StreamTest, StreamSeek_001, TestSize.Level1)
 {
-    Stream *stream = storage_->GetStream("/Root Entry", false);
+    auto stream = storage_->GetStream("/Root Entry", false);
     if (stream != nullptr) {
         stream->Seek(0);
         EXPECT_EQ(stream->Tell(), 0);
@@ -153,7 +153,7 @@ HWTEST_F(StreamTest, StreamSeek_001, TestSize.Level1)
  */
 HWTEST_F(StreamTest, StreamSeek_002, TestSize.Level1)
 {
-    Stream *stream = storage_->GetStream("/Root Entry", false);
+    auto stream = storage_->GetStream("/Root Entry", false);
     if (stream != nullptr) {
         StreamPos size = stream->Size();
         if (size > 10) {
@@ -170,7 +170,7 @@ HWTEST_F(StreamTest, StreamSeek_002, TestSize.Level1)
  */
 HWTEST_F(StreamTest, StreamSeek_003, TestSize.Level1)
 {
-    Stream *stream = storage_->GetStream("/Root Entry", false);
+    auto stream = storage_->GetStream("/Root Entry", false);
     if (stream != nullptr) {
         StreamPos size = stream->Size();
         stream->Seek(size + 100);
@@ -185,7 +185,7 @@ HWTEST_F(StreamTest, StreamSeek_003, TestSize.Level1)
  */
 HWTEST_F(StreamTest, StreamRead_001, TestSize.Level1)
 {
-    Stream *stream = storage_->GetStream("/Root Entry", false);
+    auto stream = storage_->GetStream("/Root Entry", false);
     if (stream != nullptr) {
         Byte buffer[64] = {0};
         stream->Seek(0);
@@ -287,7 +287,7 @@ HWTEST_F(StreamTest, StreamImplNullEntryReadBufferUntilNull_001, TestSize.Level1
  */
 HWTEST_F(StreamTest, StreamGetch_001, TestSize.Level1)
 {
-    Stream *stream = storage_->GetStream("/Root Entry", false);
+    auto stream = storage_->GetStream("/Root Entry", false);
     if (stream != nullptr) {
         stream->Seek(0);
         int ch = stream->Getch();
@@ -302,7 +302,7 @@ HWTEST_F(StreamTest, StreamGetch_001, TestSize.Level1)
  */
 HWTEST_F(StreamTest, StreamWrite_001, TestSize.Level1)
 {
-    Stream *stream = storage_->GetStream("/test_stream", true);
+    auto stream = storage_->GetStream("/test_stream", true);
     if (stream != nullptr) {
         Byte data[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
         stream->Seek(0);
@@ -418,10 +418,10 @@ namespace {
 HWTEST_F(StreamTest, StreamCloseSemantics_001, TestSize.Level1)
 {
     Storage storage(std::string(CONC_OEID), CfbVersion::V4);
-    Stream *stream = storage.GetStream("/close_stream", true, true);
+    auto stream = storage.GetStream("/close_stream", true, true);
     ASSERT_NE(stream, nullptr);
     std::vector<Byte> chunk(CONC_CHUNK, 0x5A);
-    WriteChunk(stream, chunk);
+    WriteChunk(stream.get(), chunk);
     EXPECT_FALSE(stream->IsClosed());
     EXPECT_FALSE(stream->Fail());
 
@@ -442,7 +442,7 @@ HWTEST_F(StreamTest, StreamCloseSemantics_001, TestSize.Level1)
     EXPECT_TRUE(stream->Fail());
 
     // Reuse must skip the closed stream and return a fresh working handle on the same entry.
-    Stream *fresh = storage.GetStream("/close_stream", false, true);
+    auto fresh = storage.GetStream("/close_stream", false, true);
     ASSERT_NE(fresh, nullptr);
     EXPECT_NE(fresh, stream);
     EXPECT_FALSE(fresh->IsClosed());
@@ -481,10 +481,10 @@ HWTEST_F(StreamTest, StreamDeleteDirClosesChildStreams_001, TestSize.Level1)
 {
     Storage storage(std::string(CONC_OEID), CfbVersion::V4);
     ASSERT_NE(storage.GetStorage("/del_dir", true), nullptr);
-    Stream *child = storage.GetStream("/del_dir/child", true, true);
+    auto child = storage.GetStream("/del_dir/child", true, true);
     ASSERT_NE(child, nullptr);
     std::vector<Byte> chunk(CONC_CHUNK, 0x5A);
-    WriteChunk(child, chunk);
+    WriteChunk(child.get(), chunk);
 
     EXPECT_TRUE(storage.DeleteEntry("/del_dir"));
     // The child stream object is still owned by the storage (not removed by the
@@ -494,7 +494,7 @@ HWTEST_F(StreamTest, StreamDeleteDirClosesChildStreams_001, TestSize.Level1)
     EXPECT_EQ(storage.GetStream("/del_dir/child", false, true), nullptr);
 
     ASSERT_NE(storage.GetStorage("/del_dir", true), nullptr);
-    Stream *revived = storage.GetStream("/del_dir/child", true, true);
+    auto revived = storage.GetStream("/del_dir/child", true, true);
     ASSERT_NE(revived, nullptr);
     EXPECT_NE(revived, child);
     EXPECT_FALSE(revived->IsClosed());
@@ -508,11 +508,11 @@ HWTEST_F(StreamTest, StreamDeleteDirClosesChildStreams_001, TestSize.Level1)
 HWTEST_F(StreamTest, StreamConcurrentReadWrite_001, TestSize.Level1)
 {
     Storage storage(std::string(CONC_OEID), CfbVersion::V4);
-    Stream *writer = storage.GetStream("/concurrent_stream", true, true);
+    auto writer = storage.GetStream("/concurrent_stream", true, true);
     ASSERT_NE(writer, nullptr);
     std::vector<Byte> chunk(CONC_CHUNK, 0x5A);
-    WriteChunk(writer, chunk);
-    Stream *reader = storage.GetStream("/concurrent_stream", false, true);
+    WriteChunk(writer.get(), chunk);
+    auto reader = storage.GetStream("/concurrent_stream", false, true);
     ASSERT_EQ(reader, writer);
 
     std::atomic<bool> failed = {false};
@@ -574,10 +574,10 @@ HWTEST_F(StreamTest, StreamConcurrentReadWrite_001, TestSize.Level1)
 HWTEST_F(StreamTest, StreamConcurrentSeekGetch_001, TestSize.Level1)
 {
     Storage storage(std::string(CONC_OEID), CfbVersion::V4);
-    Stream *stream = storage.GetStream("/concurrent_getch", true, true);
+    auto stream = storage.GetStream("/concurrent_getch", true, true);
     ASSERT_NE(stream, nullptr);
     std::vector<Byte> chunk(CONC_CHUNK, 0x5A);
-    WriteChunk(stream, chunk);
+    WriteChunk(stream.get(), chunk);
 
     std::atomic<bool> failed = {false};
     auto getchLoop = [stream, &failed]() {
@@ -611,10 +611,10 @@ HWTEST_F(StreamTest, StreamConcurrentSeekGetch_001, TestSize.Level1)
 HWTEST_F(StreamTest, StreamGetchAfterSeek_001, TestSize.Level1)
 {
     Storage storage(std::string(CONC_OEID), CfbVersion::V4);
-    Stream *stream = storage.GetStream("/getch_seekback", true, true);
+    auto stream = storage.GetStream("/getch_seekback", true, true);
     ASSERT_NE(stream, nullptr);
     std::vector<Byte> chunk(CONC_CHUNK, 0x5A);
-    WriteChunk(stream, chunk);
+    WriteChunk(stream.get(), chunk);
 
     // Seek(0) right after Write: Getch must return the first real byte, never a
     // zero-filled window that has not been read from the stream yet.
@@ -640,10 +640,10 @@ HWTEST_F(StreamTest, StreamConcurrentDeleteDuringRead_001, TestSize.Level1)
 {
     Storage storage(std::string(CONC_OEID), CfbVersion::V4);
     ASSERT_NE(storage.GetStorage("/del_dir", true), nullptr);
-    Stream *child = storage.GetStream("/del_dir/watched", true, true);
+    auto child = storage.GetStream("/del_dir/watched", true, true);
     ASSERT_NE(child, nullptr);
     std::vector<Byte> chunk(CONC_CHUNK, 0x5A);
-    WriteChunk(child, chunk);
+    WriteChunk(child.get(), chunk);
 
     // Deleting the directory closes the child stream but keeps the Stream object
     // alive (exact-match remove_if only removes the directory stream), so the
@@ -683,11 +683,11 @@ HWTEST_F(StreamTest, StreamConcurrentDeleteDuringRead_001, TestSize.Level1)
 
     // Re-create the deleted subtree: fresh unclosed stream on a fresh entry.
     ASSERT_NE(storage.GetStorage("/del_dir", true), nullptr);
-    Stream *fresh = storage.GetStream("/del_dir/watched", true, true);
+    auto fresh = storage.GetStream("/del_dir/watched", true, true);
     ASSERT_NE(fresh, nullptr);
     EXPECT_NE(fresh, child);
     EXPECT_FALSE(fresh->IsClosed());
-    WriteChunk(fresh, chunk);
+    WriteChunk(fresh.get(), chunk);
     EXPECT_FALSE(fresh->Fail());
 }
 
@@ -702,7 +702,7 @@ HWTEST_F(StreamTest, StreamConcurrentDeleteDuringRead_001, TestSize.Level1)
 HWTEST_F(StreamTest, StreamConcurrentReadWriteSameEntry_001, TestSize.Level1)
 {
     Storage storage(std::string(CONC_OEID), CfbVersion::V4);
-    Stream *base = storage.GetStream("/test_same_entry", true, true);
+    auto base = storage.GetStream("/test_same_entry", true, true);
     ASSERT_NE(base, nullptr);
     constexpr uint32_t prefixLen = 512;
     std::vector<Byte> prefix(prefixLen);
@@ -710,14 +710,14 @@ HWTEST_F(StreamTest, StreamConcurrentReadWriteSameEntry_001, TestSize.Level1)
         prefix[i] = static_cast<Byte>(i % 251U);
     }
     ASSERT_EQ(base->Tell(), 0);
-    WriteChunk(base, prefix);
+    WriteChunk(base.get(), prefix);
 
     // Two independent streams on one DirEntry: the writer's ExtendEntry
     // mutates size_/start_ under ioMutex_ (crossing the 4096 threshold
     // converts the entry from mini to big blocks, which rewrites start_),
     // while the reader snapshots the pair under the same lock.
-    Stream *reader = storage.GetStream("/test_same_entry", false, false);
-    Stream *writer = storage.GetStream("/test_same_entry", false, false);
+    auto reader = storage.GetStream("/test_same_entry", false, false);
+    auto writer = storage.GetStream("/test_same_entry", false, false);
     ASSERT_NE(reader, nullptr);
     ASSERT_NE(writer, nullptr);
     writer->Seek(static_cast<StreamPos>(prefixLen));
@@ -769,10 +769,10 @@ HWTEST_F(StreamTest, StreamConcurrentReadWriteSameEntry_001, TestSize.Level1)
 HWTEST_F(StreamTest, StreamConcurrentCreateChurnDuringRead_001, TestSize.Level1)
 {
     Storage storage(std::string(CONC_OEID), CfbVersion::V4);
-    Stream *watched = storage.GetStream("/test_churn_watched", true, true);
+    auto watched = storage.GetStream("/test_churn_watched", true, true);
     ASSERT_NE(watched, nullptr);
     std::vector<Byte> chunk(CONC_CHUNK, 0x3C);
-    WriteChunk(watched, chunk);
+    WriteChunk(watched.get(), chunk);
 
     std::atomic<bool> dataCorrupted = {false};
     std::atomic<bool> churnFailed = {false};
@@ -793,7 +793,7 @@ HWTEST_F(StreamTest, StreamConcurrentCreateChurnDuringRead_001, TestSize.Level1)
         std::vector<Byte> data(CONC_CHUNK, 0x7E);
         for (int i = 0; i < CONC_ROUNDS; ++i) {
             const std::string name = "/test_churn_" + std::to_string(i);
-            Stream *transient = storage.GetStream(name, true);
+            auto transient = storage.GetStream(name, true);
             if (transient == nullptr) {
                 churnFailed.store(true);
                 return;

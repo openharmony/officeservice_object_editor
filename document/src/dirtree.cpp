@@ -624,6 +624,30 @@ void DirTree::ListDirectory(std::vector<const DirEntry *> &result) const
     }
 }
 
+bool DirTree::ListEntriesAt(const std::string &path, std::vector<const DirEntry *> &result) const
+{
+    OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "path: %{private}s", path.c_str());
+    // Force root-based resolution: a relative path must not silently read the
+    // shared current_ cursor, which another thread may be moving.
+    const std::string absPath = (path.empty() || path[0] != '/') ? "/" + path : path;
+    const DirEntry *e = Entry(absPath);
+    if (e == nullptr || !e->Valid() || !e->IsDir()) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "path: %{private}s is not a directory", path.c_str());
+        return false;
+    }
+    const size_t index = e->Index();
+    if (index == INVALID_INDEX) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "invalid index");
+        return false;
+    }
+    std::vector<size_t> child;
+    Children(index, child);
+    for (size_t i = 0; i < child.size(); i++) {
+        result.push_back(Entry(child[i]));
+    }
+    return true;
+}
+
 bool DirTree::EnterDirectory(const std::string &dir)
 {
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "dir: %{private}s", dir.c_str());

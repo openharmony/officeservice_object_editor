@@ -1473,5 +1473,56 @@ HWTEST_F(DirTreeTest, BST_InsertViaEntry_FindAll_001, TestSize.Level1)
     EXPECT_EQ(dirtree_->Entry("/notfound", false), nullptr);
 }
 
+/**
+ * @tc.name ListEntriesAt_001
+ * @tc.desc Test ListEntriesAt with empty tree and missing paths
+ * @tc.type: FUNC
+ */
+HWTEST_F(DirTreeTest, ListEntriesAt_001, TestSize.Level1)
+{
+    dirtree_->entries_.resize(1);
+    std::vector<const DirEntry *> result;
+    // Empty path anchors at the root: valid directory, no children yet.
+    EXPECT_TRUE(dirtree_->ListEntriesAt("", result));
+    EXPECT_TRUE(result.empty());
+    // Missing paths (absolute and relative) fail.
+    EXPECT_FALSE(dirtree_->ListEntriesAt("/missing", result));
+    EXPECT_FALSE(dirtree_->ListEntriesAt("missing", result));
+}
+
+/**
+ * @tc.name ListEntriesAt_002
+ * @tc.desc ListEntriesAt must resolve the path from the root and never read or move the shared current_ cursor
+ * @tc.type: FUNC
+ */
+HWTEST_F(DirTreeTest, ListEntriesAt_002, TestSize.Level1)
+{
+    dirtree_->entries_.resize(1);
+    ASSERT_NE(dirtree_->Entry("/dirA", true, 1), nullptr);
+    ASSERT_NE(dirtree_->Entry("/dirA/fileA", true, 2), nullptr);
+    ASSERT_NE(dirtree_->Entry("/dirA/sub", true, 1), nullptr);
+    ASSERT_NE(dirtree_->Entry("/dirB", true, 1), nullptr);
+
+    std::vector<const DirEntry *> result;
+    EXPECT_TRUE(dirtree_->ListEntriesAt("/dirA", result));
+    EXPECT_EQ(result.size(), 2u);
+    // A file is not a directory.
+    EXPECT_FALSE(dirtree_->ListEntriesAt("/dirA/fileA", result));
+    // Park the shared cursor on /dirB: a relative name must still resolve
+    // against the root (under cursor semantics "dirA" would find nothing).
+    ASSERT_TRUE(dirtree_->EnterDirectory("/dirB"));
+    result.clear();
+    EXPECT_TRUE(dirtree_->ListEntriesAt("dirA", result));
+    EXPECT_EQ(result.size(), 2u);
+    // The cursor is untouched: it still lists /dirB (empty).
+    std::vector<const DirEntry *> cursorResult;
+    dirtree_->ListDirectory(cursorResult);
+    EXPECT_TRUE(cursorResult.empty());
+    // Root listing via the new API.
+    result.clear();
+    EXPECT_TRUE(dirtree_->ListEntriesAt("/", result));
+    EXPECT_EQ(result.size(), 2u);
+}
+
 }
 }

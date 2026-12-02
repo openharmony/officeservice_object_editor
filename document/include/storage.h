@@ -95,6 +95,8 @@ public:
     }
     void ListDirectory(std::list<std::string> &) const;
     void ListEntries(std::vector<const DirEntry *> &result) const;
+    // current_-free listing for an absolute path.
+    bool ListEntriesAt(const std::string &path, std::vector<const DirEntry *> &result) const;
     [[nodiscard]] uint32_t SmallBlockSize() const
     {
         std::lock_guard<std::recursive_mutex> lock(ioMutex_);

@@ -88,20 +88,24 @@ std::shared_ptr<Storage> MockGetRootStorageValid()
     return g_mockStorageShared;
 }
 
-std::unique_ptr<Stream> g_mockStream;
-Stream *MockGetStreamNull()
+std::shared_ptr<Stream> g_mockStream;
+std::shared_ptr<Stream> MockGetStreamNull()
 {
     return nullptr;
 }
 
-[[maybe_unused]] Stream *MockGetStreamValid()
+[[maybe_unused]] std::shared_ptr<Stream> MockGetStreamValid()
 {
-    std::string hmid = "00000000000000000000000000000000";
-    std::unique_ptr<StorageIO> io = std::make_unique<StorageIO>(hmid);
+    // The io must outlive the returned stream: StreamImpl keeps a raw
+    // StorageIO pointer, so park it in a static holder like the document tests.
+    static std::unique_ptr<StorageIO> io = std::make_unique<StorageIO>("00000000000000000000000000000000");
     auto impl = std::make_unique<StreamImpl>(io.get(), "/test/file");
-    g_mockStream = std::make_unique<Stream>(impl.get());
+    auto stream = std::make_unique<Stream>(impl.get());
     impl.release();
-    return g_mockStream.get();
+    // Adopt through a unique_ptr like production Storage::GetStream so the
+    // control block keeps the friended default_delete<Stream>.
+    g_mockStream = std::move(stream);
+    return g_mockStream;
 }
 
 bool MockSaveDataFalse()
@@ -458,7 +462,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_002, TestSize.Level1)
     packageData_->dataSize_ = 4;
     // Create an in-memory OLE2 Storage with a stream containing 4 bytes of test data
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_data", true, true);
+    auto stream = storage.GetStream("test_data", true, true);
     ASSERT_NE(stream, nullptr);
     Byte testData[] = {0x01, 0x02, 0x03, 0x04};
     stream->Write(testData, sizeof(testData));
@@ -466,7 +470,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_002, TestSize.Level1)
     stream->Seek(0);
     StreamPos offset = 0;
     std::string tmpFilePath = "/data/local/tmp/oe_test_write_002/oe_test_write_002.dat";
-    auto result = packageData_->WriteFileToSandbox(stream, offset, tmpFilePath);
+    auto result = packageData_->WriteFileToSandbox(stream.get(), offset, tmpFilePath);
     EXPECT_EQ(result, true);
     EXPECT_FALSE(packageData_->filepath_.empty());
     std::error_code ec;
@@ -567,7 +571,12 @@ std::vector<Byte> ReadFileToBuffer(const std::string &path)
 Stream *CreateStreamWithData(const std::string &streamName, const std::vector<Byte> &data)
 {
     static auto storage = std::make_unique<Storage>(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage->GetStream(streamName, true, true);
+    // GetStream returns shared ownership while callers keep a raw observer.
+    // This handle only needs to span the function body (Write -> Flush ->
+    // Seek); afterwards the stream stays alive in the static storage's
+    // streams_ list, so a plain local declared at first use suffices.
+    std::shared_ptr<Stream> keepAlive = storage->GetStream(streamName, true, true);
+    Stream *stream = keepAlive.get();
     if (stream == nullptr) {
         return nullptr;
     }
@@ -760,7 +769,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_005, TestSize.Level1)
     packageData_->filename_ = "oe_test_write_005.dat";
     packageData_->dataSize_ = 4;
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wfs_005", true, true);
+    auto stream = storage.GetStream("test_wfs_005", true, true);
     ASSERT_NE(stream, nullptr);
     Byte testData[] = {0x01, 0x02, 0x03, 0x04};
     stream->Write(testData, sizeof(testData));
@@ -768,7 +777,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_005, TestSize.Level1)
     stream->Seek(0);
     StreamPos offset = 0;
     std::string tmpFilePath = "/data/local/tmp/oe_test_write_005/ole.bin";
-    auto result = packageData_->WriteFileToSandbox(stream, offset, tmpFilePath);
+    auto result = packageData_->WriteFileToSandbox(stream.get(), offset, tmpFilePath);
     EXPECT_EQ(result, true);
     std::error_code ec;
     bool nativeDirExists = std::filesystem::exists("/data/local/tmp/oe_test_write_005/native", ec);
@@ -789,7 +798,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_006, TestSize.Level1)
     packageData_->filename_ = "snapshot.png";
     packageData_->dataSize_ = 4;
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wfs_006", true, true);
+    auto stream = storage.GetStream("test_wfs_006", true, true);
     ASSERT_NE(stream, nullptr);
     Byte testData[] = {0xDE, 0xAD, 0xBE, 0xEF};
     stream->Write(testData, sizeof(testData));
@@ -801,7 +810,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_006, TestSize.Level1)
     std::filesystem::create_directories("/data/local/tmp/oe_test_write_006", ec);
     std::string snapshotPath = "/data/local/tmp/oe_test_write_006/snapshot.png";
     WriteStreamToFile(snapshotPath, {0xAA, 0xBB, 0xCC, 0xDD});
-    auto result = packageData_->WriteFileToSandbox(stream, offset, tmpFilePath);
+    auto result = packageData_->WriteFileToSandbox(stream.get(), offset, tmpFilePath);
     EXPECT_EQ(result, true);
     auto snapshotContent = ReadFileToBuffer(snapshotPath);
     EXPECT_EQ(snapshotContent, (std::vector<Byte>{0xAA, 0xBB, 0xCC, 0xDD}));
@@ -820,7 +829,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_007, TestSize.Level1)
     packageData_->filename_ = "ole.bin";
     packageData_->dataSize_ = 4;
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wfs_007", true, true);
+    auto stream = storage.GetStream("test_wfs_007", true, true);
     ASSERT_NE(stream, nullptr);
     Byte testData[] = {0x11, 0x22, 0x33, 0x44};
     stream->Write(testData, sizeof(testData));
@@ -832,7 +841,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_007, TestSize.Level1)
     std::filesystem::create_directories("/data/local/tmp/oe_test_write_007", ec);
     std::string oleBinPath = "/data/local/tmp/oe_test_write_007/ole.bin";
     WriteStreamToFile(oleBinPath, {0xFF, 0xFF, 0xFF, 0xFF});
-    auto result = packageData_->WriteFileToSandbox(stream, offset, tmpFilePath);
+    auto result = packageData_->WriteFileToSandbox(stream.get(), offset, tmpFilePath);
     EXPECT_EQ(result, true);
     EXPECT_NE(packageData_->filepath_, oleBinPath);
     auto oleBinContent = ReadFileToBuffer(oleBinPath);
@@ -852,7 +861,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_008, TestSize.Level1)
     packageData_->filename_ = "oe_test_write_008.dat";
     packageData_->dataSize_ = 4;
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wfs_008", true, true);
+    auto stream = storage.GetStream("test_wfs_008", true, true);
     ASSERT_NE(stream, nullptr);
     Byte testData[] = {0x01, 0x02, 0x03, 0x04};
     stream->Write(testData, sizeof(testData));
@@ -862,7 +871,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_008, TestSize.Level1)
     std::string tmpFilePath = "/data/local/tmp/oe_test_write_008/ole.bin";
     std::error_code ec;
     std::filesystem::create_directories("/data/local/tmp/oe_test_write_008/native", ec);
-    auto result = packageData_->WriteFileToSandbox(stream, offset, tmpFilePath);
+    auto result = packageData_->WriteFileToSandbox(stream.get(), offset, tmpFilePath);
     EXPECT_EQ(result, true);
     EXPECT_NE(packageData_->filepath_.find("/native/"), std::string::npos);
     std::filesystem::remove_all("/data/local/tmp/oe_test_write_008", ec);
@@ -878,7 +887,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_009, TestSize.Level1)
     packageData_->filename_ = "../../../etc/passwd";
     packageData_->dataSize_ = 4;
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wfs_009", true, true);
+    auto stream = storage.GetStream("test_wfs_009", true, true);
     ASSERT_NE(stream, nullptr);
     Byte testData[] = {0x01, 0x02, 0x03, 0x04};
     stream->Write(testData, sizeof(testData));
@@ -886,7 +895,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_009, TestSize.Level1)
     stream->Seek(0);
     StreamPos offset = 0;
     std::string tmpFilePath = "/data/local/tmp/oe_test_write_009/ole.bin";
-    auto result = packageData_->WriteFileToSandbox(stream, offset, tmpFilePath);
+    auto result = packageData_->WriteFileToSandbox(stream.get(), offset, tmpFilePath);
     EXPECT_EQ(result, true);
     EXPECT_EQ(packageData_->filepath_.find("../../../"), std::string::npos);
     std::error_code ec;
@@ -903,7 +912,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_010, TestSize.Level1)
     packageData_->filename_ = "oe_test_write_010.dat";
     packageData_->dataSize_ = 0;
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wfs_010", true, true);
+    auto stream = storage.GetStream("test_wfs_010", true, true);
     ASSERT_NE(stream, nullptr);
     Byte testData[] = {0x01};
     stream->Write(testData, sizeof(testData));
@@ -911,7 +920,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_010, TestSize.Level1)
     stream->Seek(0);
     StreamPos offset = 0;
     std::string tmpFilePath = "/data/local/tmp/oe_test_write_010/ole.bin";
-    auto result = packageData_->WriteFileToSandbox(stream, offset, tmpFilePath);
+    auto result = packageData_->WriteFileToSandbox(stream.get(), offset, tmpFilePath);
     EXPECT_EQ(result, true);
     std::error_code ec;
     std::filesystem::remove_all("/data/local/tmp/oe_test_write_010", ec);
@@ -1000,7 +1009,7 @@ HWTEST_F(PackageDataTest, FormatOle10NativeStream_004, TestSize.Level1)
 HWTEST_F(PackageDataTest, ReadStreamUint32_004, TestSize.Level1)
 {
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_rsu_004", true, true);
+    auto stream = storage.GetStream("test_rsu_004", true, true);
     ASSERT_NE(stream, nullptr);
     Byte data[] = {0x78, 0x56, 0x34, 0x12, 0x00, 0x00};
     stream->Write(data, sizeof(data));
@@ -1009,7 +1018,7 @@ HWTEST_F(PackageDataTest, ReadStreamUint32_004, TestSize.Level1)
     uint32_t value = 0;
     StreamPos offset = 0;
     uint64_t streamSize = sizeof(data);
-    auto result = ReadStreamUint32(stream, streamSize, offset, value);
+    auto result = ReadStreamUint32(stream.get(), streamSize, offset, value);
     EXPECT_EQ(result, true);
     EXPECT_EQ(value, 0x12345678u);
     EXPECT_EQ(offset, static_cast<StreamPos>(4));
@@ -1023,7 +1032,7 @@ HWTEST_F(PackageDataTest, ReadStreamUint32_004, TestSize.Level1)
 HWTEST_F(PackageDataTest, ReadStreamUint32_005, TestSize.Level1)
 {
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_rsu_005", true, true);
+    auto stream = storage.GetStream("test_rsu_005", true, true);
     ASSERT_NE(stream, nullptr);
     Byte data[] = {0x01, 0x02};
     stream->Write(data, sizeof(data));
@@ -1032,7 +1041,7 @@ HWTEST_F(PackageDataTest, ReadStreamUint32_005, TestSize.Level1)
     uint32_t value = 0;
     StreamPos offset = 0;
     uint64_t streamSize = 10;
-    auto result = ReadStreamUint32(stream, streamSize, offset, value);
+    auto result = ReadStreamUint32(stream.get(), streamSize, offset, value);
     EXPECT_EQ(result, false);
 }
 
@@ -1095,9 +1104,9 @@ HWTEST_F(PackageDataTest, WriteDataToStream_002, TestSize.Level1)
     WriteStreamToFile(testFile, fileData);
     packageData_->filepath_ = testFile;
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wds_002", true, true);
+    auto stream = storage.GetStream("test_wds_002", true, true);
     ASSERT_NE(stream, nullptr);
-    auto result = packageData_->WriteDataToStream(stream);
+    auto result = packageData_->WriteDataToStream(stream.get());
     EXPECT_EQ(result, true);
     std::filesystem::remove_all(testDir, ec);
 }
@@ -1111,9 +1120,9 @@ HWTEST_F(PackageDataTest, WriteDataToStream_003, TestSize.Level1)
 {
     packageData_->filepath_ = "/nonexistent/path/does_not_exist.dat";
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wds_003", true, true);
+    auto stream = storage.GetStream("test_wds_003", true, true);
     ASSERT_NE(stream, nullptr);
-    auto result = packageData_->WriteDataToStream(stream);
+    auto result = packageData_->WriteDataToStream(stream.get());
     EXPECT_EQ(result, false);
 }
 
@@ -1126,9 +1135,9 @@ HWTEST_F(PackageDataTest, WriteDataToStream_004, TestSize.Level1)
 {
     packageData_->filepath_ = "";
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wds_004", true, true);
+    auto stream = storage.GetStream("test_wds_004", true, true);
     ASSERT_NE(stream, nullptr);
-    auto result = packageData_->WriteDataToStream(stream);
+    auto result = packageData_->WriteDataToStream(stream.get());
     EXPECT_EQ(result, false);
 }
 
@@ -1296,7 +1305,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_011, TestSize.Level1)
     packageData_->filename_ = "oe_test_write_011.dat";
     packageData_->dataSize_ = 8 * 1024;
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wfs_011", true, true);
+    auto stream = storage.GetStream("test_wfs_011", true, true);
     ASSERT_NE(stream, nullptr);
     std::vector<Byte> testData(8 * 1024, 0x5A);
     stream->Write(testData.data(), testData.size());
@@ -1304,7 +1313,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_011, TestSize.Level1)
     stream->Seek(0);
     StreamPos offset = 0;
     std::string tmpFilePath = "/data/local/tmp/oe_test_write_011/ole.bin";
-    auto result = packageData_->WriteFileToSandbox(stream, offset, tmpFilePath);
+    auto result = packageData_->WriteFileToSandbox(stream.get(), offset, tmpFilePath);
     EXPECT_EQ(result, true);
     auto nativeContent = ReadFileToBuffer(packageData_->filepath_);
     EXPECT_EQ(nativeContent.size(), static_cast<size_t>(8 * 1024));
@@ -1322,7 +1331,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_012, TestSize.Level1)
     packageData_->filename_ = "oe_test_write_012.dat";
     packageData_->dataSize_ = 4;
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wfs_012", true, true);
+    auto stream = storage.GetStream("test_wfs_012", true, true);
     ASSERT_NE(stream, nullptr);
     Byte testData[] = {0xCA, 0xFE, 0xBA, 0xBE};
     stream->Write(testData, sizeof(testData));
@@ -1330,7 +1339,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_012, TestSize.Level1)
     stream->Seek(0);
     StreamPos offset = 0;
     std::string tmpFilePath = "/data/local/tmp/oe_test_write_012/ole.bin";
-    auto result = packageData_->WriteFileToSandbox(stream, offset, tmpFilePath);
+    auto result = packageData_->WriteFileToSandbox(stream.get(), offset, tmpFilePath);
     EXPECT_EQ(result, true);
     auto nativeContent = ReadFileToBuffer(packageData_->filepath_);
     ASSERT_EQ(nativeContent.size(), static_cast<size_t>(4));
@@ -1352,7 +1361,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_013, TestSize.Level1)
     packageData_->filename_ = "test file (1).dat";
     packageData_->dataSize_ = 4;
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wfs_013", true, true);
+    auto stream = storage.GetStream("test_wfs_013", true, true);
     ASSERT_NE(stream, nullptr);
     Byte testData[] = {0x01, 0x02, 0x03, 0x04};
     stream->Write(testData, sizeof(testData));
@@ -1360,7 +1369,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_013, TestSize.Level1)
     stream->Seek(0);
     StreamPos offset = 0;
     std::string tmpFilePath = "/data/local/tmp/oe_test_write_013/ole.bin";
-    auto result = packageData_->WriteFileToSandbox(stream, offset, tmpFilePath);
+    auto result = packageData_->WriteFileToSandbox(stream.get(), offset, tmpFilePath);
     EXPECT_EQ(result, true);
     std::error_code ec;
     std::filesystem::remove_all("/data/local/tmp/oe_test_write_013", ec);
@@ -1420,9 +1429,9 @@ HWTEST_F(PackageDataTest, WriteDataToStream_005, TestSize.Level1)
     WriteStreamToFile(testFile, fileData);
     packageData_->filepath_ = testFile;
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wds_005", true, true);
+    auto stream = storage.GetStream("test_wds_005", true, true);
     ASSERT_NE(stream, nullptr);
-    auto result = packageData_->WriteDataToStream(stream);
+    auto result = packageData_->WriteDataToStream(stream.get());
     EXPECT_EQ(result, true);
     std::filesystem::remove_all(testDir, ec);
 }
@@ -1435,7 +1444,7 @@ HWTEST_F(PackageDataTest, WriteDataToStream_005, TestSize.Level1)
 HWTEST_F(PackageDataTest, ReadStreamUint32_006, TestSize.Level1)
 {
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_rsu_006", true, true);
+    auto stream = storage.GetStream("test_rsu_006", true, true);
     ASSERT_NE(stream, nullptr);
     Byte data[] = {0x01, 0x02, 0x03, 0x04, 0x05};
     stream->Write(data, sizeof(data));
@@ -1444,7 +1453,7 @@ HWTEST_F(PackageDataTest, ReadStreamUint32_006, TestSize.Level1)
     uint32_t value = 0;
     StreamPos offset = 1;
     uint64_t streamSize = 5;
-    auto result = ReadStreamUint32(stream, streamSize, offset, value);
+    auto result = ReadStreamUint32(stream.get(), streamSize, offset, value);
     EXPECT_EQ(result, true);
     EXPECT_EQ(offset, static_cast<StreamPos>(5));
 }
@@ -1457,7 +1466,7 @@ HWTEST_F(PackageDataTest, ReadStreamUint32_006, TestSize.Level1)
 HWTEST_F(PackageDataTest, ReadStreamUint32_007, TestSize.Level1)
 {
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_rsu_007", true, true);
+    auto stream = storage.GetStream("test_rsu_007", true, true);
     ASSERT_NE(stream, nullptr);
     Byte data[] = {0x01, 0x02, 0x03, 0x04};
     stream->Write(data, sizeof(data));
@@ -1466,7 +1475,7 @@ HWTEST_F(PackageDataTest, ReadStreamUint32_007, TestSize.Level1)
     uint32_t value = 0;
     StreamPos offset = 0;
     uint64_t streamSize = 4;
-    auto result = ReadStreamUint32(stream, streamSize, offset, value);
+    auto result = ReadStreamUint32(stream.get(), streamSize, offset, value);
     EXPECT_EQ(result, true);
     EXPECT_EQ(offset, static_cast<StreamPos>(4));
 }
@@ -1546,7 +1555,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_014, TestSize.Level1)
     packageData_->filename_ = "verify_path.dat";
     packageData_->dataSize_ = 2;
     Storage storage(std::string("0003000C-0000-0000-C000-000000000046"));
-    Stream *stream = storage.GetStream("test_wfs_014", true, true);
+    auto stream = storage.GetStream("test_wfs_014", true, true);
     ASSERT_NE(stream, nullptr);
     Byte testData[] = {0xAA, 0xBB};
     stream->Write(testData, sizeof(testData));
@@ -1554,7 +1563,7 @@ HWTEST_F(PackageDataTest, WriteFileToSandbox_014, TestSize.Level1)
     stream->Seek(0);
     StreamPos offset = 0;
     std::string tmpFilePath = "/data/local/tmp/oe_test_write_014/ole.bin";
-    auto result = packageData_->WriteFileToSandbox(stream, offset, tmpFilePath);
+    auto result = packageData_->WriteFileToSandbox(stream.get(), offset, tmpFilePath);
     EXPECT_EQ(result, true);
     std::string expectedSubstr = "/native/verify_path.dat";
     EXPECT_NE(packageData_->filepath_.find(expectedSubstr), std::string::npos);

@@ -14,6 +14,7 @@
  */
 
 #include <memory>
+#include <mutex>
 #include "native_object_editor_types.h"
 #include "content_embed_extension.h"
 #include "object_editor_extension.h"
@@ -61,6 +62,27 @@ ContentEmbed_ErrorCode PinCallbackSnapshot(ContentEmbed_ObjectHandle object,
         return CE_ERR_NULL_POINTER;
     }
     return CE_ERR_OK;
+}
+}
+
+namespace {
+// Publish an object-level callback under the owning instance's objectsMutex:
+// the extension-side readers (GetSnapshot/DoEdit/
+// GetCapability/...) read these fields while holding that mutex, so an
+// unlocked write here races with them (torn or NULL-then-valid pointer that
+// the reader then calls -> crash). An object with a null ceInstance was
+// never published into any objects map, no reader can reach it, so the
+// plain write stays safe for such unpublished objects.
+template <typename CallbackT>
+inline void SetObjectCallbackLocked(ContentEmbed_Object *object,
+    CallbackT ContentEmbed_Object::*field, CallbackT value)
+{
+    if (object->ceInstance == nullptr) {
+        object->*field = value;
+        return;
+    }
+    std::lock_guard<std::mutex> lock(object->ceInstance->objectsMutex);
+    object->*field = value;
 }
 }
 
@@ -207,7 +229,7 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Extension_RegisterOnWriteToDataStreamFunc
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "onWriteToDataStreamFunc is null");
         return CE_ERR_PARAM_INVALID;
     }
-    object->onWriteToDataStreamFunc = onWriteToDataStreamFunc;
+    SetObjectCallbackLocked(object, &ContentEmbed_Object::onWriteToDataStreamFunc, onWriteToDataStreamFunc);
     return CE_ERR_OK;
 }
 
@@ -227,7 +249,7 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Extension_RegisterOnGetSnapshotFunc(
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "onGetSnapshotFunc is null");
         return CE_ERR_PARAM_INVALID;
     }
-    object->onGetSnapshotFunc = onGetSnapshotFunc;
+    SetObjectCallbackLocked(object, &ContentEmbed_Object::onGetSnapshotFunc, onGetSnapshotFunc);
     return CE_ERR_OK;
 }
 
@@ -247,7 +269,7 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Extension_RegisterOnDoEditFunc(ContentEmb
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "onDoEditFunc is null");
         return CE_ERR_PARAM_INVALID;
     }
-    object->onDoEditFunc = onDoEditFunc;
+    SetObjectCallbackLocked(object, &ContentEmbed_Object::onDoEditFunc, onDoEditFunc);
     return CE_ERR_OK;
 }
 
@@ -267,7 +289,7 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Extension_RegisterOnGetEditStatusFunc(Con
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "onGetEditStatusFunc is null");
         return CE_ERR_PARAM_INVALID;
     }
-    object->onGetEditStatusFunc = onGetEditStatusFunc;
+    SetObjectCallbackLocked(object, &ContentEmbed_Object::onGetEditStatusFunc, onGetEditStatusFunc);
     return CE_ERR_OK;
 }
 
@@ -287,7 +309,7 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Extension_RegisterOnGetCapabilityFunc(Con
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "onGetCapabilityFunc is null");
         return CE_ERR_PARAM_INVALID;
     }
-    object->onGetCapabilityFunc = onGetCapabilityFunc;
+    SetObjectCallbackLocked(object, &ContentEmbed_Object::onGetCapabilityFunc, onGetCapabilityFunc);
     return CE_ERR_OK;
 }
 

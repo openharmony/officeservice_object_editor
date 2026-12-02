@@ -13,6 +13,9 @@
  * limitations under the License.
  */
 
+#include <mutex>
+#include <thread>
+
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #define private public
@@ -139,7 +142,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, ExecuteTransactionSql_EmptyList, TestS
 {
     db_->store_ = mockStore_;
     std::vector<std::string> emptyList;
-    bool ret = db_->ExecuteTransactionSql(emptyList);
+    bool ret = db_->ExecuteTransactionSql(db_->store_, emptyList);
     EXPECT_TRUE(ret);
 }
 
@@ -152,7 +155,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, ExecuteTransactionSql_StoreNull, TestS
 {
     db_->store_ = nullptr;
     std::vector<std::string> sqlList = {"PRAGMA FOREIGN_KEYS = ON;"};
-    bool ret = db_->ExecuteTransactionSql(sqlList);
+    bool ret = db_->ExecuteTransactionSql(db_->store_, sqlList);
     EXPECT_FALSE(ret);
 }
 
@@ -166,7 +169,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, ExecuteTransactionSql_BeginTransaction
     db_->store_ = mockStore_;
     EXPECT_CALL(*mockStore_, BeginTransaction()).WillOnce(Return(-1));
     std::vector<std::string> sqlList = {"PRAGMA FOREIGN_KEYS = ON;"};
-    bool ret = db_->ExecuteTransactionSql(sqlList);
+    bool ret = db_->ExecuteTransactionSql(db_->store_, sqlList);
     EXPECT_FALSE(ret);
 }
 
@@ -182,7 +185,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, ExecuteTransactionSql_ExecuteSqlFailed
     EXPECT_CALL(*mockStore_, ExecuteSql(_, _)).WillOnce(Return(-1));
     EXPECT_CALL(*mockStore_, RollBack()).WillOnce(Return(NativeRdb::E_OK));
     std::vector<std::string> sqlList = {"PRAGMA FOREIGN_KEYS = ON;"};
-    bool ret = db_->ExecuteTransactionSql(sqlList);
+    bool ret = db_->ExecuteTransactionSql(db_->store_, sqlList);
     EXPECT_FALSE(ret);
 }
 
@@ -199,7 +202,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, ExecuteTransactionSql_CommitFailed, Te
     EXPECT_CALL(*mockStore_, Commit()).WillOnce(Return(-1));
     EXPECT_CALL(*mockStore_, RollBack()).WillOnce(Return(NativeRdb::E_OK));
     std::vector<std::string> sqlList = {"PRAGMA FOREIGN_KEYS = ON;"};
-    bool ret = db_->ExecuteTransactionSql(sqlList);
+    bool ret = db_->ExecuteTransactionSql(db_->store_, sqlList);
     EXPECT_FALSE(ret);
 }
 
@@ -215,7 +218,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, ExecuteTransactionSql_Success, TestSiz
     EXPECT_CALL(*mockStore_, ExecuteSql(_, _)).WillRepeatedly(Return(NativeRdb::E_OK));
     EXPECT_CALL(*mockStore_, Commit()).WillOnce(Return(NativeRdb::E_OK));
     std::vector<std::string> sqlList = {"PRAGMA FOREIGN_KEYS = ON;", "CREATE TABLE test (id INTEGER);"};
-    bool ret = db_->ExecuteTransactionSql(sqlList);
+    bool ret = db_->ExecuteTransactionSql(db_->store_, sqlList);
     EXPECT_TRUE(ret);
 }
 
@@ -228,7 +231,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, QueryBySql_StoreNull, TestSize.Level1)
 {
     db_->store_ = nullptr;
     std::shared_ptr<NativeRdb::AbsSharedResultSet> resultSet;
-    auto ret = db_->QueryBySql("SELECT * FROM test", resultSet);
+    auto ret = db_->QueryBySql(db_->store_, "SELECT * FROM test", resultSet);
     EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_DB_ERR);
 }
 
@@ -242,7 +245,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, QueryBySql_ResultSetNull, TestSize.Lev
     db_->store_ = mockStore_;
     EXPECT_CALL(*mockStore_, QuerySql(_, _)).WillOnce(Return(nullptr));
     std::shared_ptr<NativeRdb::AbsSharedResultSet> resultSet;
-    auto ret = db_->QueryBySql("SELECT * FROM test", resultSet);
+    auto ret = db_->QueryBySql(db_->store_, "SELECT * FROM test", resultSet);
     EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_DB_QUERY_FAIL);
 }
 
@@ -258,7 +261,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, QueryBySql_GoToFirstRowFailed, TestSiz
     EXPECT_CALL(*mockStore_, QuerySql(_, _)).WillOnce(Return(mockResultSet));
     EXPECT_CALL(*mockResultSet, GoToFirstRow()).WillOnce(Return(-1));
     std::shared_ptr<NativeRdb::AbsSharedResultSet> resultSet;
-    auto ret = db_->QueryBySql("SELECT * FROM test", resultSet);
+    auto ret = db_->QueryBySql(db_->store_, "SELECT * FROM test", resultSet);
     EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_DB_QUERY_EMPTY);
 }
 
@@ -274,7 +277,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, QueryBySql_Success, TestSize.Level1)
     EXPECT_CALL(*mockStore_, QuerySql(_, _)).WillOnce(Return(mockResultSet));
     EXPECT_CALL(*mockResultSet, GoToFirstRow()).WillOnce(Return(NativeRdb::E_OK));
     std::shared_ptr<NativeRdb::AbsSharedResultSet> resultSet;
-    auto ret = db_->QueryBySql("SELECT * FROM test", resultSet);
+    auto ret = db_->QueryBySql(db_->store_, "SELECT * FROM test", resultSet);
     EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_OK);
     EXPECT_NE(resultSet, nullptr);
 }
@@ -291,7 +294,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, DoInsert_StoreNull, TestSize.Level1)
     NativeRdb::ValuesBucket bucket;
     bucket.PutString("oeid", "test_oeid");
     buckets.push_back(bucket);
-    bool ret = db_->DoInsert(buckets);
+    bool ret = db_->DoInsert(db_->store_, buckets);
     EXPECT_FALSE(ret);
 }
 
@@ -304,7 +307,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, DoInsert_BucketsEmpty, TestSize.Level1
 {
     db_->store_ = mockStore_;
     std::vector<NativeRdb::ValuesBucket> emptyBuckets;
-    bool ret = db_->DoInsert(emptyBuckets);
+    bool ret = db_->DoInsert(db_->store_, emptyBuckets);
     EXPECT_TRUE(ret);
 }
 
@@ -322,7 +325,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, DoInsert_BatchInsertFailed, TestSize.L
     NativeRdb::ValuesBucket bucket;
     bucket.PutString("oeid", "test_oeid");
     buckets.push_back(bucket);
-    bool ret = db_->DoInsert(buckets);
+    bool ret = db_->DoInsert(db_->store_, buckets);
     EXPECT_FALSE(ret);
 }
 
@@ -340,7 +343,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, DoInsert_Success, TestSize.Level1)
     NativeRdb::ValuesBucket bucket;
     bucket.PutString("oeid", "test_oeid");
     buckets.push_back(bucket);
-    bool ret = db_->DoInsert(buckets);
+    bool ret = db_->DoInsert(db_->store_, buckets);
     EXPECT_TRUE(ret);
 }
 
@@ -352,7 +355,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, DoInsert_Success, TestSize.Level1)
 HWTEST_F(ObjectEditorManagerDatabaseTest, DoDeleteBundle_StoreNull, TestSize.Level1)
 {
     db_->store_ = nullptr;
-    bool ret = db_->DoDeleteBundle("com.test.bundle");
+    bool ret = db_->DoDeleteBundle(db_->store_, "com.test.bundle");
     EXPECT_FALSE(ret);
 }
 
@@ -365,7 +368,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, DoDeleteBundle_DeleteFailed, TestSize.
 {
     db_->store_ = mockStore_;
     EXPECT_CALL(*mockStore_, Delete(_, _)).WillOnce(Return(-1));
-    bool ret = db_->DoDeleteBundle("com.test.bundle");
+    bool ret = db_->DoDeleteBundle(db_->store_, "com.test.bundle");
     EXPECT_FALSE(ret);
 }
 
@@ -381,7 +384,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, DoDeleteBundle_Success, TestSize.Level
     EXPECT_CALL(*mockStore_, QuerySql(_, _)).WillOnce(Return(mockResultSet));
     EXPECT_CALL(*mockResultSet, GoToFirstRow()).WillOnce(Return(-1));
     EXPECT_CALL(*mockStore_, Delete(_, _)).WillOnce(Return(NativeRdb::E_OK));
-    bool ret = db_->DoDeleteBundle("com.test.bundle");
+    bool ret = db_->DoDeleteBundle(db_->store_, "com.test.bundle");
     EXPECT_TRUE(ret);
 }
 
@@ -623,7 +626,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, GetBundleInfoValuesBuckets_NoContentEm
 HWTEST_F(ObjectEditorManagerDatabaseTest, GetBundleNameAndCreateTime_QueryFailed, TestSize.Level1)
 {
     db_->store_ = nullptr;
-    auto map = db_->GetBundleNameAndCreateTime();
+    auto map = db_->GetBundleNameAndCreateTime(db_->store_);
     EXPECT_TRUE(map.empty());
 }
 
@@ -640,7 +643,10 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, GetBundleNameAndCreateTime_Success, Te
     EXPECT_CALL(*mockResultSet, GoToFirstRow()).WillOnce(Return(NativeRdb::E_OK));
     EXPECT_CALL(*mockResultSet, GoToNextRow()).WillOnce(Return(-1));
     EXPECT_CALL(*mockResultSet, GetRow(_)).WillOnce(Return(NativeRdb::E_OK));
-    auto map = db_->GetBundleNameAndCreateTime();
+    auto map = db_->GetBundleNameAndCreateTime(db_->store_);
+    // The mocked result set delivers exactly one row and GetRow fills no
+    // column values, so the row extracts as a single empty-name entry.
+    EXPECT_EQ(map.size(), 1u);
 }
 
 /**
@@ -653,7 +659,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, PrepareRefreshDb_BundleMgrNull, TestSi
     db_->bundleMgr_ = nullptr;
     std::vector<NativeRdb::ValuesBucket> buckets;
     std::set<std::string> oldBundles;
-    auto ret = db_->PrepareRefreshDb(buckets, oldBundles);
+    auto ret = db_->PrepareRefreshDb(db_->store_, buckets, oldBundles);
     EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_DB_QUERY_FAIL);
 }
 
@@ -761,7 +767,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, HasRegisteredOEFormat_QueryFailed, Tes
 {
     db_->store_ = nullptr;
     std::string oeid;
-    bool ret = db_->HasRegisteredOEFormat("com.test.bundle", oeid);
+    bool ret = db_->HasRegisteredOEFormat(db_->store_, "com.test.bundle", oeid);
     EXPECT_FALSE(ret);
 }
 
@@ -778,7 +784,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, HasRegisteredOEFormat_GetRowFailed, Te
     EXPECT_CALL(*mockResultSet, GoToFirstRow()).WillOnce(Return(NativeRdb::E_OK));
     EXPECT_CALL(*mockResultSet, GetRow(_)).WillOnce(Return(-1));
     std::string oeid;
-    bool ret = db_->HasRegisteredOEFormat("com.test.bundle", oeid);
+    bool ret = db_->HasRegisteredOEFormat(db_->store_, "com.test.bundle", oeid);
     EXPECT_FALSE(ret);
 }
 
@@ -795,7 +801,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, HasRegisteredOEFormat_EmptyOeid, TestS
     EXPECT_CALL(*mockResultSet, GoToFirstRow()).WillOnce(Return(NativeRdb::E_OK));
     EXPECT_CALL(*mockResultSet, GetRow(_)).WillOnce(Return(NativeRdb::E_OK));
     std::string oeid;
-    bool ret = db_->HasRegisteredOEFormat("com.test.bundle", oeid);
+    bool ret = db_->HasRegisteredOEFormat(db_->store_, "com.test.bundle", oeid);
     EXPECT_FALSE(ret);
 }
 
@@ -882,7 +888,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, CreateDefaultTable_Success, TestSize.L
     EXPECT_CALL(*mockStore_, BeginTransaction()).WillOnce(Return(NativeRdb::E_OK));
     EXPECT_CALL(*mockStore_, ExecuteSql(_, _)).WillRepeatedly(Return(NativeRdb::E_OK));
     EXPECT_CALL(*mockStore_, Commit()).WillOnce(Return(NativeRdb::E_OK));
-    bool ret = db_->CreateDefaultTable();
+    bool ret = db_->CreateDefaultTable(db_->store_);
     EXPECT_TRUE(ret);
 }
 
@@ -895,7 +901,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, CreateDefaultTable_ExecuteTransactionF
 {
     db_->store_ = mockStore_;
     EXPECT_CALL(*mockStore_, BeginTransaction()).WillOnce(Return(-1));
-    bool ret = db_->CreateDefaultTable();
+    bool ret = db_->CreateDefaultTable(db_->store_);
     EXPECT_FALSE(ret);
 }
 
@@ -1604,7 +1610,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, HasRegisteredOEFormat_Success, TestSiz
             return NativeRdb::E_OK;
         }));
     std::string oeid;
-    bool ret = db_->HasRegisteredOEFormat("com.test.bundle", oeid);
+    bool ret = db_->HasRegisteredOEFormat(db_->store_, "com.test.bundle", oeid);
     EXPECT_TRUE(ret);
     EXPECT_EQ(oeid, "test_oeid_123");
 }
@@ -1622,7 +1628,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, GetBundleNameAndCreateTime_GetRowFaile
     EXPECT_CALL(*mockResultSet, GoToFirstRow()).WillOnce(Return(NativeRdb::E_OK));
     EXPECT_CALL(*mockResultSet, GoToNextRow()).WillOnce(Return(-1));
     EXPECT_CALL(*mockResultSet, GetRow(_)).WillOnce(Return(-1));
-    auto map = db_->GetBundleNameAndCreateTime();
+    auto map = db_->GetBundleNameAndCreateTime(db_->store_);
     EXPECT_TRUE(map.empty());
 }
 
@@ -1694,7 +1700,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, PrepareRefreshDb_NoExtensions, TestSiz
     db_->store_ = mockStore_;
     std::vector<NativeRdb::ValuesBucket> buckets;
     std::set<std::string> oldBundles;
-    auto ret = db_->PrepareRefreshDb(buckets, oldBundles);
+    auto ret = db_->PrepareRefreshDb(db_->store_, buckets, oldBundles);
     EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_OK);
 }
 
@@ -1711,7 +1717,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, PrepareRefreshDb_QueryExtFailed, TestS
     db_->store_ = mockStore_;
     std::vector<NativeRdb::ValuesBucket> buckets;
     std::set<std::string> oldBundles;
-    auto ret = db_->PrepareRefreshDb(buckets, oldBundles);
+    auto ret = db_->PrepareRefreshDb(db_->store_, buckets, oldBundles);
     EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_OK);
 }
 
@@ -1750,7 +1756,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, DoInsert_MultipleBuckets, TestSize.Lev
         bucket.PutString("oeid", "test_oeid_" + std::to_string(i));
         buckets.push_back(bucket);
     }
-    bool ret = db_->DoInsert(buckets);
+    bool ret = db_->DoInsert(db_->store_, buckets);
     EXPECT_TRUE(ret);
 }
 
@@ -1766,7 +1772,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, ExecuteTransactionSql_SingleSqlSuccess
     EXPECT_CALL(*mockStore_, ExecuteSql(_, _)).WillOnce(Return(NativeRdb::E_OK));
     EXPECT_CALL(*mockStore_, Commit()).WillOnce(Return(NativeRdb::E_OK));
     std::vector<std::string> sqlList = {"PRAGMA FOREIGN_KEYS = ON;"};
-    bool ret = db_->ExecuteTransactionSql(sqlList);
+    bool ret = db_->ExecuteTransactionSql(db_->store_, sqlList);
     EXPECT_TRUE(ret);
 }
 
@@ -1782,7 +1788,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, CreateDefaultTable_Failed, TestSize.Le
     EXPECT_CALL(*mockStore_, ExecuteSql(_, _)).WillRepeatedly(Return(NativeRdb::E_OK));
     EXPECT_CALL(*mockStore_, Commit()).WillOnce(Return(-1));
     EXPECT_CALL(*mockStore_, RollBack()).WillOnce(Return(NativeRdb::E_OK));
-    bool ret = db_->CreateDefaultTable();
+    bool ret = db_->CreateDefaultTable(db_->store_);
     EXPECT_FALSE(ret);
 }
 
@@ -1827,7 +1833,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, DoDeleteBundle_WithRegisteredOE, TestS
             return NativeRdb::E_OK;
         }));
     EXPECT_CALL(*mockStore_, Delete(_, _)).WillOnce(Return(NativeRdb::E_OK));
-    bool ret = db_->DoDeleteBundle("com.test.bundle");
+    bool ret = db_->DoDeleteBundle(db_->store_, "com.test.bundle");
     EXPECT_TRUE(ret);
 }
 
@@ -2000,7 +2006,7 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, HasRegisteredOEFormat_StoreNull, TestS
 {
     db_->store_ = nullptr;
     std::string oeid;
-    bool ret = db_->HasRegisteredOEFormat("com.test.bundle", oeid);
+    bool ret = db_->HasRegisteredOEFormat(db_->store_, "com.test.bundle", oeid);
     EXPECT_FALSE(ret);
 }
 
@@ -2016,15 +2022,13 @@ HWTEST_F(ObjectEditorManagerDatabaseTest, DoInsert_StoreNullThenBuckets, TestSiz
     NativeRdb::ValuesBucket bucket;
     bucket.PutString("oeid", "test_oeid");
     buckets.push_back(bucket);
-    bool ret = db_->DoInsert(buckets);
+    bool ret = db_->DoInsert(db_->store_, buckets);
     EXPECT_FALSE(ret);
     db_->store_ = mockStore_;
     std::vector<NativeRdb::ValuesBucket> emptyBuckets;
-    ret = db_->DoInsert(emptyBuckets);
+    ret = db_->DoInsert(db_->store_, emptyBuckets);
     EXPECT_TRUE(ret);
 }
-
 }
-
 } // namespace ObjectEditor
 } // namespace OHOS

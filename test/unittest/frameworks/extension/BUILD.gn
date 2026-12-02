@@ -48,6 +48,7 @@ ohos_unittest("object_editor_extension_test") {
 
   deps = [
     "${object_editor_path}/frameworks/kits/extension:content_embed_extension",
+    "${object_editor_path}/frameworks/ndk:content_embed_ndk",
     "${object_editor_path}/document:content_embed_document",
   ]
 

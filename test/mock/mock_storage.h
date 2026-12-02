@@ -33,7 +33,7 @@ public:
     MOCK_METHOD(bool, EnterDirectory, (const std::string &directory), ());
     MOCK_METHOD(void, LeaveDirectory, (), ());
     MOCK_METHOD(DirEntry *, GetStorage, (const std::string &path, bool create), ());
-    MOCK_METHOD(Stream *, GetStream, (const std::string &name, bool create, bool reuse), ());
+    MOCK_METHOD(std::shared_ptr<Stream>, GetStream, (const std::string &name, bool create, bool reuse), ());
     MOCK_METHOD(DirEntry *, GetRootEntry, (), ());
     MOCK_METHOD(DirEntry *, GetEntry, (const std::string &path, bool create), ());
     MOCK_METHOD(bool, Flush, (), ());

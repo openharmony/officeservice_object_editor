@@ -333,6 +333,8 @@ ErrCode ObjectEditorExtension::GetSnapshot(const std::string &documentId)
         return ObjectorEditorExtensionErrCode::EXTENSION_NULL_POINTER;
     }
     std::shared_ptr<ContentEmbed_Object> object;
+    OH_ContentEmbed_Extension_OnGetCapabilityFunc onGetCapabilityFunc = nullptr;
+    OH_ContentEmbed_Extension_OnGetSnapshotFunc onGetSnapshotFunc = nullptr;
     {
         std::lock_guard<std::mutex> lock(ceInstance_->objectsMutex);
         auto iter = ceInstance_->objects.find(documentId);
@@ -350,20 +352,25 @@ ErrCode ObjectEditorExtension::GetSnapshot(const std::string &documentId)
             return ObjectorEditorExtensionErrCode::EXTENSION_ERR_INVALID_CALLER_TOKEN;
         }
         object = iter->second;
+        // Snapshot under the lock: RegisterOnGetCapabilityFunc and
+        // RegisterOnGetSnapshotFunc write these fields under the same mutex. The calls
+        // below use the snapshots only, never a re-read of the fields.
+        onGetCapabilityFunc = object->onGetCapabilityFunc;
+        onGetSnapshotFunc = object->onGetSnapshotFunc;
     }
     // Callbacks invoked outside the lock to prevent deadlock if the callback
     // re-enters and tries to acquire objectsMutex.
-    if (object->onGetCapabilityFunc == nullptr) {
+    if (onGetCapabilityFunc == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::EXTENSION, "onGetCapabilityFunc is nullptr");
         return ObjectorEditorExtensionErrCode::EXTENSION_CALLBACK_NULL;
     }
     uint32_t bitmask = 0;
-    object->onGetCapabilityFunc(object.get(), &bitmask);
+    onGetCapabilityFunc(object.get(), &bitmask);
     if ((bitmask & CE_CAPABILITY_SUPPORT_SNAPSHOT) == 0) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::EXTENSION, "capability not support");
         return ObjectorEditorExtensionErrCode::EXTENSION_CAPABILITY_NOT_SUPPORT;
     }
-    object->onGetSnapshotFunc(object.get());
+    onGetSnapshotFunc(object.get());
     return ObjectorEditorExtensionErrCode::EXTENSION_OK;
 }
 
@@ -375,6 +382,8 @@ ErrCode ObjectEditorExtension::DoEdit(const std::string &documentId)
         return ObjectorEditorExtensionErrCode::EXTENSION_NULL_POINTER;
     }
     std::shared_ptr<ContentEmbed_Object> object;
+    OH_ContentEmbed_Extension_OnGetCapabilityFunc onGetCapabilityFunc = nullptr;
+    OH_ContentEmbed_Extension_OnDoEditFunc onDoEditFunc = nullptr;
     {
         std::lock_guard<std::mutex> lock(ceInstance_->objectsMutex);
         auto iter = ceInstance_->objects.find(documentId);
@@ -392,20 +401,25 @@ ErrCode ObjectEditorExtension::DoEdit(const std::string &documentId)
             return ObjectorEditorExtensionErrCode::EXTENSION_ERR_INVALID_CALLER_TOKEN;
         }
         object = iter->second;
+        // Snapshot under the lock: RegisterOnGetCapabilityFunc and
+        // RegisterOnDoEditFunc write these fields under the same mutex.
+        // The calls below use the snapshots only, never a re-read of the fields.
+        onGetCapabilityFunc = object->onGetCapabilityFunc;
+        onDoEditFunc = object->onDoEditFunc;
     }
     // Callbacks invoked outside the lock to prevent deadlock if the callback
     // re-enters and tries to acquire objectsMutex.
-    if (object->onGetCapabilityFunc == nullptr) {
+    if (onGetCapabilityFunc == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::EXTENSION, "onGetCapabilityFunc is nullptr");
         return ObjectorEditorExtensionErrCode::EXTENSION_CALLBACK_NULL;
     }
     uint32_t bitmask = 0;
-    object->onGetCapabilityFunc(object.get(), &bitmask);
+    onGetCapabilityFunc(object.get(), &bitmask);
     if ((bitmask & CE_CAPABILITY_SUPPORT_DO_EDIT) == 0) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::EXTENSION, "capability not support");
         return ObjectorEditorExtensionErrCode::EXTENSION_CAPABILITY_NOT_SUPPORT;
     }
-    object->onDoEditFunc(object.get());
+    onDoEditFunc(object.get());
     return ObjectorEditorExtensionErrCode::EXTENSION_OK;
 }
 
@@ -421,6 +435,7 @@ ErrCode ObjectEditorExtension::GetEditStatus(const std::string &documentId, bool
         return ObjectorEditorExtensionErrCode::EXTENSION_PARAM_INVALID;
     }
     std::shared_ptr<ContentEmbed_Object> object;
+    OH_ContentEmbed_Extension_OnGetEditStatusFunc onGetEditStatusFunc = nullptr;
     {
         std::lock_guard<std::mutex> lock(ceInstance_->objectsMutex);
         auto iter = ceInstance_->objects.find(documentId);
@@ -438,10 +453,14 @@ ErrCode ObjectEditorExtension::GetEditStatus(const std::string &documentId, bool
             return ObjectorEditorExtensionErrCode::EXTENSION_ERR_INVALID_CALLER_TOKEN;
         }
         object = iter->second;
+        // Snapshot under the lock: RegisterOnGetEditStatusFunc writes this
+        // field under the same mutex. The call below
+        // uses the snapshot only, never a re-read of the field.
+        onGetEditStatusFunc = object->onGetEditStatusFunc;
     }
     // Callback invoked outside the lock to prevent deadlock if the callback
     // re-enters and tries to acquire objectsMutex.
-    object->onGetEditStatusFunc(object.get(), isEditing, isModified);
+    onGetEditStatusFunc(object.get(), isEditing, isModified);
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::EXTENSION, "isEditing:%{public}d, isModified:%{public}d",
         *isEditing, *isModified);
     return ObjectorEditorExtensionErrCode::EXTENSION_OK;
@@ -462,7 +481,11 @@ ErrCode ObjectEditorExtension::GetExtensionEditStatus(bool &isEditing)
     }
     // Copy all valid shared_ptrs under the lock so callbacks can be invoked
     // outside without risking deadlock if they re-enter and acquire objectsMutex.
-    std::vector<std::shared_ptr<ContentEmbed_Object>> objectsSnapshot;
+    // The function pointers are snapshotted under the same lock:
+    // RegisterOnGetEditStatusFunc writes them under that mutex,
+    // and the calls below use the snapshots only.
+    std::vector<std::pair<std::shared_ptr<ContentEmbed_Object>,
+        OH_ContentEmbed_Extension_OnGetEditStatusFunc>> objectsSnapshot;
     {
         std::lock_guard<std::mutex> lock(ceInstance_->objectsMutex);
         for (const auto &iter : ceInstance_->objects) {
@@ -470,13 +493,13 @@ ErrCode ObjectEditorExtension::GetExtensionEditStatus(bool &isEditing)
                 OBJECT_EDITOR_LOGE(ObjectEditorDomain::EXTENSION, "onGetEditStatusFunc is nullptr");
                 continue;
             }
-            objectsSnapshot.push_back(iter.second);
+            objectsSnapshot.emplace_back(iter.second, iter.second->onGetEditStatusFunc);
         }
     }
     for (const auto &object : objectsSnapshot) {
         bool objectIsEditing = false;
         bool objectIsModified = false;
-        object->onGetEditStatusFunc(object.get(), &objectIsEditing, &objectIsModified);
+        object.second(object.first.get(), &objectIsEditing, &objectIsModified);
         if (objectIsEditing) {
             isEditing = true;
             break;
@@ -497,6 +520,7 @@ ErrCode ObjectEditorExtension::GetCapability(const std::string &documentId, uint
         return ObjectorEditorExtensionErrCode::EXTENSION_PARAM_INVALID;
     }
     std::shared_ptr<ContentEmbed_Object> object;
+    OH_ContentEmbed_Extension_OnGetCapabilityFunc onGetCapabilityFunc = nullptr;
     {
         std::lock_guard<std::mutex> lock(ceInstance_->objectsMutex);
         auto iter = ceInstance_->objects.find(documentId);
@@ -514,10 +538,14 @@ ErrCode ObjectEditorExtension::GetCapability(const std::string &documentId, uint
             return ObjectorEditorExtensionErrCode::EXTENSION_ERR_INVALID_CALLER_TOKEN;
         }
         object = iter->second;
+        // Snapshot under the lock: RegisterOnGetCapabilityFunc writes this
+        // field under the same mutex. The call below
+        // uses the snapshot only, never a re-read of the field.
+        onGetCapabilityFunc = object->onGetCapabilityFunc;
     }
     // Callback invoked outside the lock to prevent deadlock if the callback
     // re-enters and tries to acquire objectsMutex.
-    object->onGetCapabilityFunc(object.get(), bitmask);
+    onGetCapabilityFunc(object.get(), bitmask);
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::EXTENSION, "bitmask: %{public}u", *bitmask);
     return ObjectorEditorExtensionErrCode::EXTENSION_OK;
 }
@@ -664,7 +692,16 @@ ErrCode ObjectEditorExtension::CreateObject(std::unique_ptr<ObjectEditorDocument
             OBJECT_EDITOR_LOGI(ObjectEditorDomain::EXTENSION, "create document by file linking");
             return ObjectorEditorExtensionErrCode::EXTENSION_OK;
         }
-        if (object->onWriteToDataStreamFunc == nullptr) {
+        // Snapshot under the lock: RegisterOnWriteToDataStreamFunc writes
+        // this field under the same mutex. The check
+        // and the call below use the snapshot only, never a re-read of the
+        // field.
+        OH_ContentEmbed_Extension_OnWriteToDataStreamFunc onWriteToDataStreamFunc = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(ceInstance_->objectsMutex);
+            onWriteToDataStreamFunc = object->onWriteToDataStreamFunc;
+        }
+        if (onWriteToDataStreamFunc == nullptr) {
             OBJECT_EDITOR_LOGE(ObjectEditorDomain::EXTENSION, "onWriteToDataStreamFunc is nullptr");
             // Roll back only when the map still holds the object this call
             // inserted: a concurrent Close may have erased it already, and a
@@ -677,7 +714,7 @@ ErrCode ObjectEditorExtension::CreateObject(std::unique_ptr<ObjectEditorDocument
             }
             return ObjectorEditorExtensionErrCode::EXTENSION_CALLBACK_NULL;
         }
-        object->onWriteToDataStreamFunc(object.get());
+        onWriteToDataStreamFunc(object.get());
     }
     return ObjectorEditorExtensionErrCode::EXTENSION_OK;
 }

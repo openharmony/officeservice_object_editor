@@ -69,7 +69,12 @@ void ObjectEditorExtensionDeathRecipient::OnRemoteDied(const OHOS::wptr<OHOS::IR
 void ObjectEditorExtensionDeathRecipient::NotifyExtensionAbnormalExit(
     struct ContentEmbed_ExtensionProxy *proxy)
 {
-    if (proxy->onErrorFunc == nullptr) {
+    OH_ContentEmbed_ClientCallbackOnErrorFunc onErrorFunc = nullptr;
+    {
+        auto lock = ObjectEditorClient::GetInstance().AcquireCallbackLock();
+        onErrorFunc = proxy->onErrorFunc;
+    }
+    if (onErrorFunc == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT, "onErrorFunc is null");
         return;
     }
@@ -77,7 +82,7 @@ void ObjectEditorExtensionDeathRecipient::NotifyExtensionAbnormalExit(
         sptr<IRemoteObject> oeExtensionRemoteObject = proxy->objectEditorService->GetRemoteObject();
         if (oeExtensionRemoteObject == nullptr) {
             OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT, "extension remote object is null");
-            proxy->onErrorFunc(proxy, ContentEmbed_ErrorCode::CE_ERR_EXTENSION_ABNORMAL_EXIT);
+            onErrorFunc(proxy, ContentEmbed_ErrorCode::CE_ERR_EXTENSION_ABNORMAL_EXIT);
             return;
         }
         ExtensionStopReason stopReason = ExtensionStopReason::UNKNOWN;
@@ -88,7 +93,7 @@ void ObjectEditorExtensionDeathRecipient::NotifyExtensionAbnormalExit(
             return;
         }
     }
-    proxy->onErrorFunc(proxy, ContentEmbed_ErrorCode::CE_ERR_EXTENSION_ABNORMAL_EXIT);
+    onErrorFunc(proxy, ContentEmbed_ErrorCode::CE_ERR_EXTENSION_ABNORMAL_EXIT);
 }
 
 } // namespace ObjectEditor

@@ -83,7 +83,7 @@ std::unique_ptr<PackageData> PackageData::LoadFromDocument(std::shared_ptr<Objec
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "stream is null");
         return nullptr;
     }
-    if (!data->ParseOle10NativeStream(stream, document->GetTmpFilePath())) {
+    if (!data->ParseOle10NativeStream(stream.get(), document->GetTmpFilePath())) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "LoadData failed");
         return nullptr;
     }
@@ -492,7 +492,7 @@ bool PackageData::SaveData()
         return false;
     }
     // write data to stream
-    if (!withData && !WriteDataToStream(ole10NativeStream)) {
+    if (!withData && !WriteDataToStream(ole10NativeStream.get())) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "WriteDataToStream failed");
         return false;
     }

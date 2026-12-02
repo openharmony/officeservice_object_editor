@@ -29,6 +29,28 @@ constexpr int32_t EVENT_SIZE_OFFSET = 16;
 const uint64_t FILE_WATCHER_FD_TAG = fdsan_create_owner_tag(FDSAN_OWNER_TYPE_DEFAULT, 0xD005118);
 }
 
+// Sets up inotifyFd_ (inotify_init1 + fdsan tag) and attaches the watch.
+// Must be called with mutex_ held; on failure the fd is closed and
+// inotifyFd_ reset, leaving no fd residue behind.
+bool FileWatcher::SetupWatchFd()
+{
+    inotifyFd_ = inotify_init1(IN_NONBLOCK);
+    if (inotifyFd_ < 0) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "create inotify fd failed: %{public}s", strerror(errno));
+        return false;
+    }
+    fdsan_exchange_owner_tag(inotifyFd_, 0, FILE_WATCHER_FD_TAG);
+    watchDescriptor_ = inotify_add_watch(inotifyFd_, filepath_.c_str(),
+        IN_MODIFY | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF | IN_CLOSE_WRITE);
+    if (watchDescriptor_ < 0) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "add watch failed: %{public}s", strerror(errno));
+        fdsan_close_with_tag(inotifyFd_, FILE_WATCHER_FD_TAG);
+        inotifyFd_ = -1;
+        return false;
+    }
+    return true;
+}
+
 bool FileWatcher::Start()
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "in");
@@ -36,55 +58,135 @@ bool FileWatcher::Start()
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "callback is nullptr");
         return false;
     }
+    // Single-flight latch for the whole sequence. The stale-thread join below
+    // can block for up to one select timeout, and a concurrent Start()
+    // squeezing into that window would re-arm running_ while the stale
+    // thread is still alive: that thread exits only by observing
+    // running_ == false, so the early re-arm would make it unkillable and
+    // hang our join forever. The guard releases the latch on every exit.
+    bool expected = false;
+    if (!starting_.compare_exchange_strong(expected, true)) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "start already in progress");
+        return false;
+    }
+    struct StartingGuard {
+        explicit StartingGuard(std::atomic<bool> &flag) : flag_(flag) {}
+        ~StartingGuard()
+        {
+            flag_.store(false);
+        }
+        std::atomic<bool> &flag_;
+    } guard(starting_);
+    pthread_t staleThread = 0;
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         if (running_.load()) {
             OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "watcher is running");
             return false;
         }
-        inotifyFd_ = inotify_init1(IN_NONBLOCK);
-        if (inotifyFd_ < 0) {
-            OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "create inotify fd failed: %{public}s", strerror(errno));
+        if (!SetupWatchFd()) {
             return false;
         }
-        fdsan_exchange_owner_tag(inotifyFd_, 0, FILE_WATCHER_FD_TAG);
-        watchDescriptor_ = inotify_add_watch(inotifyFd_, filepath_.c_str(),
-            IN_MODIFY | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF | IN_CLOSE_WRITE);
-        if (watchDescriptor_ < 0) {
-            OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "add watch failed: %{public}s", strerror(errno));
-            fdsan_close_with_tag(inotifyFd_, FILE_WATCHER_FD_TAG);
-            inotifyFd_ = -1;
-            return false;
+        // Claim a residue (a previous watcher thread that stopped itself on
+        // an error path and was never reaped) only after fd setup succeeded:
+        // the early returns above must leave the residue claimable by a later
+        // Stop()/Start(), not discard the tid. The claim must precede
+        // pthread_create below so the create cannot overwrite watchThread_
+        // while the old tid is still unreaped.
+        if (threadCreated_.load() && !pthread_equal(pthread_self(), watchThread_)) {
+            staleThread = watchThread_;
+            watchThread_ = 0;
+            threadCreated_.store(false);
         }
-        running_.store(true);
+        // running_ is deliberately NOT re-armed here: the claimed thread may
+        // still be alive inside WatchLoop and exits only by observing
+        // running_ == false at its loop check. Re-arming before it dies would
+        // resurrect it into an unkillable loop and hang the join below.
     }
-    threadCreated_.store(true);
-    int32_t result = pthread_create(&watchThread_, nullptr, FileWatcher::ThreadFuncStatic, this);
-    if (result != 0) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "create thread failed: %{public}d", result);
-        threadCreated_.store(false);
-        CleanupResources();
+    // Join the stale thread outside mutex_: the watcher thread holds mutex_
+    // inside ReadEvents' select, so joining under the lock would block every
+    // other lock user for the whole join. running_ stays false for the whole
+    // join (the latch excludes other Start()s, and only Start() re-arms it),
+    // so the stale thread exits at its next loop check — at most one select
+    // timeout — and the join is bounded.
+    if (staleThread != 0) {
+        int32_t joinRet = pthread_join(staleThread, nullptr);
+        if (joinRet != 0) {
+            OBJECT_EDITOR_LOGW(ObjectEditorDomain::PACKAGE, "join stale watcher failed: %{public}d", joinRet);
+        }
+    }
+    if (!LaunchWatchThread()) {
         return false;
     }
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "start watch file: %{private}s", filepath_.c_str());
     return true;
 }
 
+// Creates and publishes the watcher thread in one mutex_ critical section,
+// after the stale thread (if any) has been joined outside the lock by
+// Start(). Must be called with the starting_ latch held and outside mutex_.
+bool FileWatcher::LaunchWatchThread()
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    // Re-check before creating: a concurrent Stop() — or the claimed
+    // thread's own error-path Stop — that ran during the join above went
+    // through CleanupResources and closed the fd we just set up
+    // (inotifyFd_ < 0). threadCreated_ cannot be set at this point (we
+    // hold the only claim and the latch excludes other Start()s), but it
+    // stays as an invariant guard: creating now would overwrite that
+    // live tid and run two watchers on one fd set. Note !running_ is NOT
+    // usable here — running_ has not been re-armed yet, so it is false
+    // on every path.
+    if (inotifyFd_ < 0 || threadCreated_.load()) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "watcher state changed during start");
+        return false;
+    }
+    running_.store(true);
+    int32_t result = pthread_create(&watchThread_, nullptr, FileWatcher::ThreadFuncStatic, this);
+    if (result != 0) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "create thread failed: %{public}d", result);
+        running_.store(false);
+        CleanupResources();
+        return false;
+    }
+    // Published only after pthread_create succeeded, inside the same
+    // critical section: Stop() can never observe threadCreated_ == true
+    // with an uninitialized watchThread_.
+    threadCreated_.store(true);
+    return true;
+}
+
+pthread_t FileWatcher::ClaimJoinTask()
+{
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!threadCreated_.load() || pthread_equal(pthread_self(), watchThread_)) {
+        // Nothing to join, or Stop() reached from the watcher thread itself:
+        // joining pthread_self() is undefined behavior per POSIX, so leave the
+        // exiting thread to be reaped by a later Stop()/Start() instead.
+        return 0;
+    }
+    pthread_t tid = watchThread_;
+    watchThread_ = 0;
+    threadCreated_.store(false);
+    return tid;
+}
+
 void FileWatcher::Stop()
 {
-    if (!running_.load() || !threadCreated_.load()) {
-        CleanupResources();
-        return;
-    }
+    OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "in");
     running_.store(false);
-    // pthread_join(pthread_self()) is undefined behavior per POSIX. Stop() is
-    // reached from the watcher thread itself on error paths (WatchLoop/ReadEvents/
-    // ProcessEvent/HandleReadError); in that case skip the join and let the thread
-    // exit WatchLoop naturally since running_ is now false. External callers
-    // (destructor, ObjectEditorPackage::Stop) still join to reap the thread.
-    if (!pthread_equal(pthread_self(), watchThread_)) {
-        pthread_join(watchThread_, nullptr);
-        threadCreated_.store(false);
+    // Claim the join task exactly once under mutex_ so that two concurrent
+    // external Stop() calls cannot both pthread_join the same tid (UB). The
+    // decision is based on threadCreated_, not running_: a watcher thread that
+    // stopped itself leaves the flag set, and that zombie must be reaped here.
+    pthread_t threadToJoin = ClaimJoinTask();
+    // Join outside mutex_: the watcher thread holds mutex_ inside ReadEvents'
+    // select loop; joining under the lock would deadlock until it times out.
+    if (threadToJoin != 0) {
+        int32_t joinRet = pthread_join(threadToJoin, nullptr);
+        if (joinRet != 0) {
+            OBJECT_EDITOR_LOGW(ObjectEditorDomain::PACKAGE, "join watcher failed: %{public}d", joinRet);
+        }
     }
     CleanupResources();
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "stop watch file: %{private}s", filepath_.c_str());

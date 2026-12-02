@@ -13,6 +13,9 @@
  * limitations under the License.
  */
 
+#include <atomic>
+#include <thread>
+
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
@@ -26,6 +29,7 @@
 #include "object_editor_client.h"
 #include "object_editor_config.h"
 #include "object_editor_err_code.h"
+#include "object_editor_extension_death_recipient.h"
 #include "object_editor_extension_proxy.h"
 #undef private
 
@@ -1402,6 +1406,56 @@ HWTEST_F(ObjectEditorProxyCapiOneTest, ContentEmbed_Format_Destructor_002, TestS
     format->fileNameExtensions[1] = new char[5];
     strcpy_s(format->fileNameExtensions[1], 5, "xls");
     delete format;
+}
+
+namespace {
+std::atomic<int> g_testErrorCalls = 0;
+}
+
+void TestCountingErrorFunc(ContentEmbed_ExtensionProxy *proxy, ContentEmbed_ErrorCode error)
+{
+    // Re-acquires the callback lock exactly like a Register call does: with
+    // the fixed OnRemoteDied the user callback runs outside the lock, so
+    // this must never deadlock (FCT CONC-20261008 Test).
+    auto lock = ObjectEditorClient::GetInstance().AcquireCallbackLock();
+    g_testErrorCalls.fetch_add(1, std::memory_order_relaxed);
+}
+
+/**
+ * @tc.name: OH_ContentEmbed_Proxy_RegisterOnErrorFunc_ConcurrentDeath_001
+ * @tc.desc: RegisterOnErrorFunc (locked write) racing OnRemoteDied (locked
+ *           snapshot + outside-call) on the same proxy must not deadlock,
+ *           crash, or drop a dispatch (FCT CONC-20261008 Test)
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorProxyCapiOneTest, OH_ContentEmbed_Proxy_RegisterOnErrorFunc_ConcurrentDeath_001,
+    TestSize.Level1)
+{
+    ContentEmbed_ExtensionProxy *proxy = new ContentEmbed_ExtensionProxy();
+    proxy->objectEditorService = nullptr; // OnRemoteDied takes the no-service path
+    ASSERT_EQ(OH_ContentEmbed_Proxy_RegisterOnErrorFunc(proxy, TestCountingErrorFunc), CE_ERR_OK);
+    ObjectEditorExtensionDeathRecipient recipient(proxy);
+    g_testErrorCalls.store(0);
+    constexpr int loops = 200;
+    auto registerer = [&proxy]() {
+        for (int i = 0; i < loops; ++i) {
+            OH_ContentEmbed_Proxy_RegisterOnErrorFunc(proxy, TestCountingErrorFunc);
+        }
+    };
+    auto diedDispatcher = [&recipient]() {
+        OHOS::wptr<OHOS::IRemoteObject> remote;
+        for (int i = 0; i < loops; ++i) {
+            recipient.OnRemoteDied(remote);
+        }
+    };
+    std::thread registerThread(registerer);
+    std::thread diedThread(diedDispatcher);
+    registerThread.join();
+    diedThread.join();
+    // Every death dispatch must have observed a registered callback: with
+    // the locked write/read pairing no dispatch can be lost to a torn read.
+    EXPECT_EQ(g_testErrorCalls.load(), loops);
+    delete proxy;
 }
 
 } // namespace ObjectEditor

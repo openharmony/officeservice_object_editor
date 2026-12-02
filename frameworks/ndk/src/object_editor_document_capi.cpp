@@ -311,8 +311,8 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Helper_RequireStream(ContentEmbed_Stream 
         return CE_ERR_NULL_POINTER;
     }
     if (!handle->stream || handle->storage != storage.get()) {
-        Stream *stream = storage->GetStream(handle->path, false, true);
-        if (stream == nullptr) {
+        std::shared_ptr<Stream> stream = storage->GetStream(handle->path, false, true);
+        if (!stream) {
             OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "GetStream failed, path: %{private}s",
                 handle->path.c_str());
             return CE_ERR_NULL_POINTER;
@@ -328,9 +328,9 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Helper_RequireStream(ContentEmbed_Stream 
             return CE_ERR_STREAM_OPERATION_FAILED;
         }
         handle->storage = storage.get();
-        handle->stream = stream;
+        handle->stream = std::move(stream);
     }
-    streamOut = handle->stream;
+    streamOut = handle->stream.get();
     handle->pos = streamOut->Tell();
     return CE_ERR_OK;
 }
@@ -764,8 +764,8 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Helper_GetStreamInternal(ContentEmbed_Sto
             targetPath.c_str());
         return CE_ERR_STORAGE_OPERATION_FAILED;
     }
-    Stream *stream = storage->GetStream(targetPath, create, true);
-    if (stream == nullptr) {
+    std::shared_ptr<Stream> stream = storage->GetStream(targetPath, create, true);
+    if (!stream) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::CLIENT_NDK, "get stream failed");
         return CE_ERR_STREAM_OPERATION_FAILED;
     }

@@ -18,6 +18,7 @@
 
 #include <map>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -38,7 +39,11 @@ class ObjectEditorManagerDatabase {
 
 public:
     void Init();
-    bool Initted() const { return store_ != nullptr; }
+    bool Initted() const
+    {
+        std::shared_lock<std::shared_mutex> lock(storeMutex_);
+        return store_ != nullptr;
+    }
     void AddBundle(const std::string &bundleName);
     void RemoveBundle(const std::string &bundleName);
     void UpdateBundle(const std::string &bundleName);
@@ -57,27 +62,42 @@ public:
 private:
     ObjectEditorManagerDatabase();
     ~ObjectEditorManagerDatabase();
+    // store_ snapshot discipline: the store_ pointer is
+    // read on SA handler threads and written on the init/user-switch flow without
+    // a common lock. Every flow copies the shared_ptr under storeMutex_ once and
+    // passes it down, so the RdbStore object outlives concurrent reassignment and
+    // a whole transaction runs on one store instance.
+    std::shared_ptr<NativeRdb::RdbStore> SnapshotStore() const;
     bool OpenDb();
     bool DeleteDb();
-    bool CreateDefaultTable();
+    bool CreateDefaultTable(const std::shared_ptr<NativeRdb::RdbStore> &store);
     bool InitSubscriber();
-    bool ExecuteTransactionSql(const std::vector<std::string> &sqlList);
+    bool ExecuteTransactionSql(const std::shared_ptr<NativeRdb::RdbStore> &store,
+        const std::vector<std::string> &sqlList);
 
     ObjectEditorManagerErrCode GetBundleInfoValuesBuckets(const std::string &bundleName,
         std::vector<NativeRdb::ValuesBucket> &buckets) const;
-    bool DoInsert(const std::vector<NativeRdb::ValuesBucket> &buckets);
-    bool DoDeleteBundle(const std::string &bundleName);
-    ObjectEditorManagerErrCode QueryBySql(const std::string &sql,
-        std::shared_ptr<NativeRdb::AbsSharedResultSet> &pResultSet,
+    bool DoInsert(const std::shared_ptr<NativeRdb::RdbStore> &store,
+        const std::vector<NativeRdb::ValuesBucket> &buckets);
+    bool DoDeleteBundle(const std::shared_ptr<NativeRdb::RdbStore> &store, const std::string &bundleName);
+    ObjectEditorManagerErrCode QueryBySql(const std::shared_ptr<NativeRdb::RdbStore> &store,
+        const std::string &sql, std::shared_ptr<NativeRdb::AbsSharedResultSet> &pResultSet,
         const std::vector<NativeRdb::ValueObject> &whereArgs = {}) const;
-    std::map<std::string, int64_t> GetBundleNameAndCreateTime() const;
+    std::map<std::string, int64_t> GetBundleNameAndCreateTime(
+        const std::shared_ptr<NativeRdb::RdbStore> &store) const;
     void ParseExtensionInfos(const std::map<std::string, int64_t> &dbBundles,
         std::vector<AppExecFwk::ExtensionAbilityInfo> &extensionInfos,
         std::vector<NativeRdb::ValuesBucket> &buckets, std::set<std::string> &oldBundles) const;
-    ObjectEditorManagerErrCode PrepareRefreshDb(std::vector<NativeRdb::ValuesBucket> &buckets,
-        std::set<std::string> &oldBundles) const;
+    ObjectEditorManagerErrCode PrepareRefreshDb(const std::shared_ptr<NativeRdb::RdbStore> &store,
+        std::vector<NativeRdb::ValuesBucket> &buckets, std::set<std::string> &oldBundles) const;
+    // Runs the delete-old/insert-new refresh transaction on the given store
+    // snapshot. Store discipline: the whole transaction must stay on one
+    // store instance, so the caller passes the snapshot taken at flow entry.
+    ObjectEditorManagerErrCode ApplyRefreshTransaction(const std::shared_ptr<NativeRdb::RdbStore> &store,
+        std::vector<NativeRdb::ValuesBucket> &buckets, const std::set<std::string> &oldBundles);
     ObjectEditorManagerErrCode RefreshDb();
-    bool HasRegisteredOEFormat(const std::string &bundleName, std::string &oeid) const;
+    bool HasRegisteredOEFormat(const std::shared_ptr<NativeRdb::RdbStore> &store,
+        const std::string &bundleName, std::string &oeid) const;
 
     void HandleOpenDb();
     void OnUserSwitched();
@@ -91,6 +111,7 @@ private:
         void OnReceiveEvent(const EventFwk::CommonEventData &eventData) override;
     };
 
+    mutable std::shared_mutex storeMutex_;
     std::shared_ptr<OHOS::NativeRdb::RdbStore> store_;
     std::string dbDir_;
     std::string dbPath_;

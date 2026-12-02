@@ -55,10 +55,20 @@ public:
     [[nodiscard]] int Result() const;
     void Path(std::string &result) const;
     void ListEntries(std::vector<const DirEntry *> &result) const;
+    // current_-free listing: resolves the path (relative names are anchored
+    // at the ROOT, never at the shared current_ cursor) and lists that
+    // directory's children within one atomic lock hold. Replaces the
+    // save->EnterDirectory->ListEntries->restore dance whose four separate
+    // lock acquisitions let concurrent traversals corrupt the shared cursor.
+    [[nodiscard]] bool ListEntriesAt(const std::string &path, std::vector<const DirEntry *> &result) const;
     [[nodiscard]] bool EnterDirectory(const std::string &directory);
     void LeaveDirectory();
     [[nodiscard]] DirEntry *GetStorage(const std::string &path, bool create = false);
-    [[nodiscard]] Stream *GetStream(const std::string &name, bool create = false, bool reuse = false);
+    // Shared ownership with callers: DeleteEntry /
+    // ~Storage only Close() + drop their reference; a caller-held copy keeps
+    // the (closed) Stream alive so every later call fails fast instead of
+    // dereferencing freed memory.
+    [[nodiscard]] std::shared_ptr<Stream> GetStream(const std::string &name, bool create = false, bool reuse = false);
     [[nodiscard]] DirEntry *GetRootEntry();
     [[nodiscard]] DirEntry *GetEntry(const std::string &path, bool create = false);
     [[nodiscard]] bool Flush();
@@ -74,7 +84,10 @@ public:
     [[nodiscard]] uint32_t TransactionSignature() const;
 private:
     std::unique_ptr<StorageIO> io_;
-    std::list<std::unique_ptr<Stream>> streams_;
+    // Streams are held by shared_ptr so external handles (ContentEmbed_Stream,
+    // CopyStreamData, package layer) keep a closed-but-valid Stream object alive
+    // after DeleteEntry removes it from this list.
+    std::list<std::shared_ptr<Stream>> streams_;
     mutable std::recursive_mutex mutex_;
     Storage(const Storage &);
     Storage &operator=(const Storage &);

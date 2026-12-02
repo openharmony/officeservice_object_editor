@@ -43,8 +43,11 @@ Storage::~Storage()
 {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     // Close every open stream before member destruction: Close() drains
-    // in-flight Read/Write on Stream* handles shared via GetStream(reuse=true),
-    // so destroying the Stream objects cannot race a concurrent operation.
+    // in-flight Read/Write on Stream objects shared via GetStream(reuse=true),
+    // so destroying the Storage cannot race a concurrent operation.
+    // Streams may outlive the Storage via caller-held
+    // shared_ptr copies; they stay closed and fail
+    // fast instead of touching the freed io_/DirEntry members.
     for (const auto &stream : streams_) {
         if (stream) {
             stream->Close();
@@ -70,6 +73,18 @@ void Storage::ListEntries(std::vector<const DirEntry *> &result) const
         return;
     }
     io_->ListEntries(result);
+}
+
+bool Storage::ListEntriesAt(const std::string &path, std::vector<const DirEntry *> &result) const
+{
+    // Single lock hold from path resolution to listing; current_ is neither
+    // read nor written.
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!io_) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "io is null");
+        return false;
+    }
+    return io_->ListEntriesAt(path, result);
 }
 
 bool Storage::EnterDirectory(const std::string &directory)
@@ -155,7 +170,7 @@ void Storage::Path(std::string &result) const
     io_->Path(result);
 }
 
-Stream *Storage::GetStream(const std::string &name, bool create, bool reuse)
+std::shared_ptr<Stream> Storage::GetStream(const std::string &name, bool create, bool reuse)
 {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "name: %{private}s, create: %{public}d, reuse: %{public}d",
@@ -180,7 +195,7 @@ Stream *Storage::GetStream(const std::string &name, bool create, bool reuse)
     if (reuse) {
         for (const auto &stream : streams_) {
             if (stream && !stream->IsClosed() && stream->Path() == fullName) {
-                return stream.get();  // reuse=true: two threads share the same Stream*
+                return stream;  // reuse=true: two threads share the same Stream object
             }
         }
     }
@@ -194,9 +209,13 @@ Stream *Storage::GetStream(const std::string &name, bool create, bool reuse)
     auto impl = std::make_unique<StreamImpl>(io_.get(), fullName);
     auto stream = std::make_unique<Stream>(impl.get());
     impl.release();
-    streams_.push_back(std::move(stream));
+    // Share ownership with the caller. Move the
+    // unique_ptr so the control block keeps default_delete<Stream>, the
+    // already-friended deleter for Stream's private destructor.
+    std::shared_ptr<Stream> shared(std::move(stream));
+    streams_.push_back(shared);
 
-    return streams_.back().get();
+    return shared;
 }
 
 DirEntry *Storage::GetRootEntry()
@@ -265,8 +284,8 @@ bool Storage::DeleteEntry(const std::string &path)
     }
     // Close matching streams (including child streams of a deleted directory)
     // BEFORE the DirEntry is destroyed: Close() drains in-flight Read/Write on
-    // the shared Stream* and makes later calls fail fast, so no operation can
-    // dereference the freed entry while io_->DeleteEntry removes it.
+    // the shared Stream object and makes later calls fail fast, so no operation
+    // can dereference the freed entry while io_->DeleteEntry removes it.
     // Empty paths never match: with path == "" the
     // child prefix "/" would close every stream although the delete always fails.
     // Fail-closed: if io_->DeleteEntry fails afterwards, the closed streams stay
@@ -285,7 +304,10 @@ bool Storage::DeleteEntry(const std::string &path)
     }
     bool result = io_->DeleteEntry(path);
     if (result) {
-        streams_.remove_if([&path](const std::unique_ptr<Stream> &stream) {
+        // Drop storage ownership only: caller-held
+        // shared_ptr copies keep the closed Stream object alive, so cached
+        // handles fail fast instead of touching freed memory.
+        streams_.remove_if([&](const std::shared_ptr<Stream> &stream) {
             return stream && stream->Path() == path;
         });
     }
