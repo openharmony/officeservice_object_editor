@@ -86,28 +86,7 @@ ErrCode ObjectEditorPackage::DoEdit(const std::string &documentId)
     }
     std::string filepath = packageData_->GetFilePath();
     watcher_ = std::make_shared<FileWatcher>(filepath,
-        [this](uint32_t mask, const std::string &watchedPath) {
-            OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "file mask:%{public}d, path:%{private}s",
-                mask, watchedPath.c_str());
-            std::lock_guard<std::mutex> cbLock(mutex_);
-            if (packageData_ == nullptr) {
-                OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "lambda packageData is null");
-                return;
-            }
-            packageData_->SaveData();
-            if (clientCb_ != nullptr && document_ != nullptr) {
-                auto newDocument = ObjectEditorDocument::LoadFromFile(document_->GetTmpFilePath());
-                if (newDocument == nullptr) {
-                    OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "load document failed");
-                    return;
-                }
-                newDocument->SetDocumentId(document_->GetDocumentId());
-                if (document_->GetTmpFileUri().has_value()) {
-                    newDocument->SetTmpFileUri(document_->GetTmpFileUri().value());
-                }
-                clientCb_->OnUpdate(newDocument);
-            }
-        });
+        [this](uint32_t mask, const std::string &watchedPath) { OnWatchedFileChanged(mask, watchedPath); });
     if (watcher_ == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "watcher is null");
         return ERR_INVALID_VALUE;
@@ -118,6 +97,45 @@ ErrCode ObjectEditorPackage::DoEdit(const std::string &documentId)
         return ERR_INVALID_VALUE;
     }
     return OpenFile(SystemUtils::GetUriFromPath(filepath));
+}
+
+void ObjectEditorPackage::OnWatchedFileChanged(uint32_t mask, const std::string &watchedPath)
+{
+    OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "file mask:%{public}d, path:%{private}s",
+        mask, watchedPath.c_str());
+    // Snapshot under mutex_ only (constitution 4): SaveData/LoadFromFile are
+    // long file and stream operations, and OnUpdate is a synchronous binder
+    // callback -- all must run outside the lock, otherwise every package IPC
+    // method blocks on the IO and a client re-entering Close from OnUpdate
+    // deadlocks on this non-recursive mutex_. Close and the destructor join
+    // this watcher thread before destroying members, and the strong-reference
+    // copies keep the snapshot targets alive for the whole lock-free section.
+    std::shared_ptr<PackageData> packageData;
+    std::shared_ptr<ObjectEditorDocument> document;
+    sptr<IObjectEditorClientCallback> clientCb;
+    {
+        std::lock_guard<std::mutex> cbLock(mutex_);
+        packageData = packageData_;
+        document = document_;
+        clientCb = clientCb_;
+    }
+    if (packageData == nullptr) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "lambda packageData is null");
+        return;
+    }
+    packageData->SaveData();
+    if (clientCb != nullptr && document != nullptr) {
+        auto newDocument = ObjectEditorDocument::LoadFromFile(document->GetTmpFilePath());
+        if (newDocument == nullptr) {
+            OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "load document failed");
+            return;
+        }
+        newDocument->SetDocumentId(document->GetDocumentId());
+        if (document->GetTmpFileUri().has_value()) {
+            newDocument->SetTmpFileUri(document->GetTmpFileUri().value());
+        }
+        clientCb->OnUpdate(newDocument);
+    }
 }
 
 ErrCode ObjectEditorPackage::GetEditStatus(const std::string &documentId, bool *isEditing, bool *isModified)
