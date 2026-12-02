@@ -89,9 +89,37 @@ Cli --> Doc
 
 ### 构建与测试
 
-构建从 OpenHarmony 源码树根进入（本仓无 build.sh；须检出在 `foundation/officeservice/object_editor`）：`./build.sh --product-name {product} --ccache --build-target object_editor`（arm64 加 `--target-cpu arm64`）。组件默认编译，退出需改源码树 `productdefine/common/inherit/rich.json`。GN 标签以 `object_editor.gni` 的 `object_editor_path` 为前缀；`bundle.json` 的 `group_type` 是目标清单的事实源。
+**构建入口**：`./build.sh` 是 OpenHarmony 源码树顶层脚本（本仓无 build.sh），须从源码树根执行；本仓检出路径必须为 `foundation/officeservice/object_editor`（`object_editor.gni` 的 `object_editor_path` 指向它，GN 标签以前缀 `//foundation/officeservice/object_editor/...` 引用兄弟模块）。常用命令：`./build.sh --product-name {product} --ccache --build-target object_editor`（64 位 ARM 加 `--target-cpu arm64`）；单测试套 `--build-target <套名>`（套名见 `test/unittest/<module>/BUILD.gn`，如 `object_editor_client_test`）。组件默认编译，退出需改源码树 `productdefine/common/inherit/rich.json`（移除 `object_editor`）；`bundle.json` 的 `group_type`（fwk/service/test）是目标清单事实源，依赖 27 个 OH 组件。
 
-测试目标 40 个 `ohos_unittest`（`module_out_path = "object_editor/object_editor"`，按模块分布于 `test/unittest/<module>/`）+ 18 个 NDK proxy fuzzer（`test/fuzztest/frameworks/ndk/proxy/`）。mock 体系在 `test/mock/`（链接期符号抢占 + gmock + 二进制补桩 `stub.h` 三种机制）。构建单个套：`--build-target <套名>`（如 `object_editor_client_test`）。覆盖率由 `resources/config/build` 的 `object_editor_feature_coverage`（默认 false）开关。本次仅生成文档，未运行构建与测试。
+**构建目标**（`part:object_editor`）：
+
+| 构建目标 | 类型 | 产物 |
+|---|---|---|
+| `frameworks/kits/extension:content_embed_extension` | 共享库 | `libcontent_embed_extension.z.so`（Extension 框架 + extension_ability 骨架） |
+| `frameworks/kits/extension:content_embed_extension_module` | 共享库 | dlopen 入口（`extensionability/`，type 511） |
+| `client:content_embed_client` | 共享库 | `libcontent_embed_client.z.so`（含 document/package/common 源码） |
+| `system_ability:content_embed_service` | 共享库 | `libcontent_embed_service.z.so`（SA 主体，`use_exceptions`） |
+| `utils:content_embed_utils` | 共享库 | 权限/事件/日志工具 |
+| `sa_profile:object_editor_service_sa_profile` | profile | `/system/profile/object_editor_service.json` |
+| `etc:object_editor_service_etc` / `:object_editor_service_diversion` | 配置 | init cfg / `diversion_map.json` |
+| `test:test_target` | group | `unittest:unittest` + `fuzztest:fuzztest` |
+
+**代码结构一览**：`interfaces/kits/c`（公共头）、`interfaces/innerkits/include`（内部 IPC 头，无 GN 目标）、`frameworks/kits/extension`（Extension 运行时）、`extension_ability`（Extension IPC 骨架，编入 extension 库）、`client`（客户端库）、`document`（MS-CFB 复合文档引擎）、`package`（通用包兜底，编入 client 库）、`system_ability`（SA 主体）、`database`（注册库）、`common`（配置/用户/系统工具）、`utils`（权限/事件/日志）、`sa_profile`/`etc`（SA profile 与 init/改道配置）、`test`（单测 + fuzz + mock）。各目录职责与关键对象见上文逻辑架构表。
+
+**特性开关**：`object_editor_dlp_part_enabled`（`object_editor.gni`，默认 true，无 dlp part 时 false）；`object_editor_feature_coverage`（`resources/config/build/BUILD.gn`，默认 false，经 `resources/config/build:coverage_flags`）；`is_emulator`（GN 内建，定义 `IS_EMULATOR`，放宽 linking 路径校验）。
+
+**服务身份**（调试时相关）：SA 66528，进程 `object_editor_service`（`sa_main` 启动），UID/GID `object_editor_service`，SELinux `u:r:ohos_object_editor_service:s0`，APL `system_basic`，权限 `GET_BUNDLE_INFO_PRIVILEGED`/`GRANT_URI_PERMISSION_PRIVILEGED`/`GET_DEFAULT_APPLICATION`/`START_ABILITIES_FROM_BACKGROUND`/`MANAGE_LOCAL_ACCOUNTS`，数据目录 `/data/service/el2/public/object_editor_service`（init job 只建顶层，`database/<userId>/` 由 `HandleOpenDb` 创建）。`bindercall` 按需拉起、`auto-restart=false`（崩溃后靠客户端 `LoadSystemAbility` 恢复）；**空闲自退出**：600s 无 IPC 且无活跃连接 → `UnloadSystemAbility`（`OnIdle()` 为空实现，不依赖 samgr idle）；Extension 空闲 20s 停用；停止原因查询窗口 60s。
+
+**测试体系**：
+
+- 单测：40 个 `ohos_unittest` target，`module_out_path = "object_editor/object_editor"`，按模块分布 `test/unittest/<module>/`。
+- Fuzz：18 个 fuzzer，仅覆盖 proxy 入口，目录名 `ohcontentembed*_fuzzer`、内部 cpp 为 `oh_contentembed_*.cpp`。
+- **mock 复用**：`test/mock/` 已有三种机制——链接期符号抢占（`message_parcel/`、`ability_manager_client/`、`system_ability/`、`access_token/`、`ipc_skeleton/`、`hisysevent/`）、gmock（`bundle_mgr/`、`rdb/`、`resource_manager/` 及各接口 mock）、二进制补桩（`stub.h`，mprotect 改代码段）。优先复用，勿手搓替代。注意 `mock_object_editor_client.h`/`mock_object_editor_extension_proxy.h` 文件名与实际 mock 内容不符，用前先读。
+- **`private=public` 约定是有意为之，不是坏味道**：多数 system_ability 测试 target 设 `defines = ["private=public"]`；共享 `testcase_flags`（`-Wall -Werror -g3 -Dprivate=public -Dprotected=public`）仅被 unittest 引用（fuzz 不引用）。
+- 覆盖率由 `object_editor_feature_coverage` 开关控制。
+- DLP 分支在单测中不可达（无测试 target 定义 `WITH_DLP`），相关单测恒走 false 分支。
+
+**参考文档**：仓内 `README.md` 是面向用户的规范（中文）——服务生命周期、OE Extension 注册、文档嵌入、文档编辑四大流程及 `OH_ContentEmbed_*` API 时序以它为准；官方文档在源码树 `docs/zh-cn/application-dev/content-embed/`（本机 `/home/wxg/docs/`）。本仓无 `opencode.json`。
 
 ## 架构约束
 

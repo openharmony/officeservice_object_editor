@@ -101,7 +101,7 @@ ErrCode ObjectEditorPackage::DoEdit(const std::string &documentId)
             fileUri = SystemUtils::GetUriFromPath(filepath);
         }
     }
-    // OpenFile issues the StartAbility binder call to AMS: run it outside
+    // OpenFile issues the StartAbility binder call: run it outside
     // mutex_ so the long IPC does not block every other package IPC method
     // on this instance (same lock-held-IPC family as the watcher callback).
     return OpenFile(fileUri);
