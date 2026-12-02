@@ -493,7 +493,7 @@ void StreamImpl::UpdateCache()
     cacheSize_ = Read(cacheStartSz, cache_.data(), static_cast<std::streamsize>(bytes));
 }
 
-bool StreamImpl::PrepareWrite(const Byte *data, uint32_t &maxlen)
+bool StreamImpl::PrepareWrite(const Byte *data, uint64_t &maxlen)
 {
     if (!entry_ || !data || maxlen == 0) [[unlikely]] {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "entry, data, or maxlen is null");
@@ -517,7 +517,7 @@ bool StreamImpl::PrepareWrite(const Byte *data, uint32_t &maxlen)
     return true;
 }
 
-bool StreamImpl::EnsureWriteCapacity(uint32_t &targetLen)
+bool StreamImpl::EnsureWriteCapacity(uint64_t &targetLen)
 {
     if (entry_ == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "entry is null");
@@ -542,8 +542,9 @@ bool StreamImpl::EnsureWriteCapacity(uint32_t &targetLen)
     if (!io_->ExtendEntry(entry_, desiredSize)) {
         const StreamPos currentSize = entry_->Size();
         const StreamPos trimmed = (currentSize > currentPos) ? (currentSize - currentPos) : 0;
-        targetLen = static_cast<uint32_t>(std::min<StreamPos>(trimmed,
-            static_cast<StreamPos>(std::numeric_limits<uint32_t>::max())));
+        // Full 64-bit trim: the uint32 cap existed only because targetLen was
+        // 32-bit; the caller may write everything the entry can still hold.
+        targetLen = trimmed;
         state_ |= (EOF_FLAG | BAD_FLAG);
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT,
             "ExtendEntry failed trimmed: %{public}" PRIu64 ", state: %{public}u",
@@ -554,11 +555,46 @@ bool StreamImpl::EnsureWriteCapacity(uint32_t &targetLen)
     return targetLen > 0;
 }
 
-uint32_t StreamImpl::WriteMiniBlocks(const Byte *data, uint32_t targetLen,
+bool StreamImpl::ResolveMiniPhysicalOffset(size_t index, uint64_t offset, uint64_t smallBlockSize,
+    uint64_t bigBlockSize, const std::vector<uint32_t> &sbrootEntry, uint64_t &physicalOffset)
+{
+    if (smallBlockSize == 0 || bigBlockSize == 0) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "smallBlockSize or bigBlockSize is 0");
+        return false;
+    }
+    const uint32_t minifatIndex = blocks_[index];
+    if (static_cast<uint64_t>(minifatIndex) > UINT64_MAX / smallBlockSize) {
+        state_ |= BAD_FLAG;
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "minifatIndex * smallBlockSize overflow");
+        return false;
+    }
+    const uint64_t position = static_cast<uint64_t>(minifatIndex) * smallBlockSize;
+    const size_t bbindex = static_cast<size_t>(position / bigBlockSize);
+    if (bbindex >= sbrootEntry.size()) {
+        state_ |= BAD_FLAG;
+        return false;
+    }
+    const uint32_t bbindice = sbrootEntry[bbindex];
+    if (static_cast<uint64_t>(bbindice) > UINT64_MAX / bigBlockSize) {
+        state_ |= BAD_FLAG;
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "bbindice * bigBlockSize overflow");
+        return false;
+    }
+    const uint64_t baseOffset = static_cast<uint64_t>(bbindice) * bigBlockSize;
+    const uint64_t miniOffset = position % bigBlockSize;
+    if (baseOffset > UINT64_MAX - bigBlockSize - miniOffset - offset) {
+        state_ |= BAD_FLAG;
+        return false;
+    }
+    physicalOffset = baseOffset + bigBlockSize + miniOffset + offset;
+    return true;
+}
+
+uint64_t StreamImpl::WriteMiniBlocks(const Byte *data, uint64_t targetLen,
     uint64_t smallBlockSize, uint64_t bigBlockSize)
 {
-    OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "targetLen: %{public}u, pos: %{public}" PRIu64,
-        targetLen, static_cast<uint64_t>(pos_));
+    OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "targetLen: %{public}" PRIu64 ", pos: %{public}" PRIu64,
+        static_cast<uint64_t>(targetLen), static_cast<uint64_t>(pos_));
     if (smallBlockSize == 0 || bigBlockSize == 0) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "smallBlockSize or bigBlockSize is 0");
         return 0;
@@ -580,33 +616,13 @@ uint32_t StreamImpl::WriteMiniBlocks(const Byte *data, uint32_t targetLen,
         return 0;
     }
     uint64_t offset = static_cast<uint64_t>(pos_ % static_cast<std::streamsize>(smallBlockSize));
-    uint32_t count = 0;
+    uint64_t count = 0;
     for (; ((index < blocks_.size()) && (count < targetLen)); index++) {
-        const uint32_t minifatIndex = blocks_[index];
-        if (static_cast<uint64_t>(minifatIndex) > UINT64_MAX / smallBlockSize) {
-            state_ |= BAD_FLAG;
-            OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "minifatIndex * smallBlockSize overflow");
+        uint64_t physicalOffset = 0;
+        if (!ResolveMiniPhysicalOffset(index, offset, smallBlockSize, bigBlockSize, sbrootEntry,
+            physicalOffset)) {
             return count;
         }
-        const uint64_t position = static_cast<uint64_t>(minifatIndex) * smallBlockSize;
-        const size_t bbindex = static_cast<size_t>(position / bigBlockSize);
-        if (bbindex >= sbrootEntry.size()) {
-            state_ |= BAD_FLAG;
-            return count;
-        }
-        const uint32_t bbindice = sbrootEntry[bbindex];
-        if (static_cast<uint64_t>(bbindice) > UINT64_MAX / bigBlockSize) {
-            state_ |= BAD_FLAG;
-            OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "bbindice * bigBlockSize overflow");
-            return count;
-        }
-        uint64_t baseOffset = static_cast<uint64_t>(bbindice) * bigBlockSize;
-        uint64_t miniOffset = position % bigBlockSize;
-        if (baseOffset > UINT64_MAX - bigBlockSize - miniOffset - offset) {
-            state_ |= BAD_FLAG;
-            return count;
-        }
-        const uint64_t physicalOffset = baseOffset + bigBlockSize + miniOffset + offset;
         const uint64_t canWrite64 = smallBlockSize - offset;
         const uint32_t canWrite =
             static_cast<uint32_t>(std::min<uint64_t>(canWrite64, static_cast<uint64_t>(targetLen - count)));
@@ -624,10 +640,10 @@ uint32_t StreamImpl::WriteMiniBlocks(const Byte *data, uint32_t targetLen,
     return count;
 }
 
-uint32_t StreamImpl::WriteBigBlocks(const Byte *data, uint32_t targetLen, uint64_t bigBlockSize)
+uint64_t StreamImpl::WriteBigBlocks(const Byte *data, uint64_t targetLen, uint64_t bigBlockSize)
 {
-    OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "targetLen: %{public}u, pos: %{public}" PRIu64,
-        targetLen, static_cast<uint64_t>(pos_));
+    OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "targetLen: %{public}" PRIu64 ", pos: %{public}" PRIu64,
+        static_cast<uint64_t>(targetLen), static_cast<uint64_t>(pos_));
     if (bigBlockSize == 0) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "bigBlockSize is 0");
         return 0;
@@ -641,7 +657,7 @@ uint32_t StreamImpl::WriteBigBlocks(const Byte *data, uint32_t targetLen, uint64
     }
     
     uint64_t offset = static_cast<uint64_t>(pos_ % static_cast<std::streamsize>(bigBlockSize));
-    uint32_t count = 0;
+    uint64_t count = 0;
     for (; ((index < blocks_.size()) && (count < targetLen)); index++) {
         const uint64_t blockOffset = static_cast<uint64_t>(blocks_[index]) * bigBlockSize;
         if (blockOffset > UINT64_MAX - bigBlockSize - offset) {
@@ -671,9 +687,9 @@ uint32_t StreamImpl::WriteBigBlocks(const Byte *data, uint32_t targetLen, uint64
     return count;
 }
 
-uint32_t StreamImpl::Write(const Byte *data, uint32_t maxlen)
+uint64_t StreamImpl::Write(const Byte *data, uint64_t maxlen)
 {
-    OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "maxlen: %{public}u", maxlen);
+    OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "maxlen: %{public}" PRIu64, static_cast<uint64_t>(maxlen));
     std::lock_guard<std::recursive_mutex> lock(streamMutex_);
     if (closed_) {
         state_ |= BAD_FLAG;
@@ -698,30 +714,36 @@ uint32_t StreamImpl::Write(const Byte *data, uint32_t maxlen)
     }
     if (!EnsureWriteCapacity(maxlen)) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT,
-            "EnsureWriteCapacity failed, maxlen: %{public}u, pos: %{public}" PRIu64,
-            maxlen, static_cast<uint64_t>(pos_));
+            "EnsureWriteCapacity failed, maxlen: %{public}" PRIu64 ", pos: %{public}" PRIu64,
+            static_cast<uint64_t>(maxlen), static_cast<uint64_t>(pos_));
         return 0;
     }
     if (!io_) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::DOCUMENT, "io is null");
         return 0;
     }
-    const uint32_t targetLen = maxlen;
+    const uint64_t targetLen = maxlen;
     const uint64_t bigBlockSize = io_->BigBlockSize();
     const uint64_t smallBlockSize = io_->SmallBlockSize();
 
-    uint32_t count = 0;
+    uint64_t count = 0;
     if (io_->GetHeader() && entry_->Size() < io_->GetHeader()->Threshold()) {
         count = WriteMiniBlocks(data, targetLen, smallBlockSize, bigBlockSize);
     } else {
         count = WriteBigBlocks(data, targetLen, bigBlockSize);
     }
-    if (pos_ > std::numeric_limits<std::streamsize>::max() - count) {
-        return 0;
+    if (count > 0) {
+        // A positive count implies pos_ >= 0: the write loops' block-index
+        // and offset-overflow guards reject a negative pos_ before any byte
+        // lands, so the unsigned rewrite below is exact.
+        const uint64_t newPos = static_cast<uint64_t>(pos_) + count;
+        if (newPos > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+            return 0;
+        }
+        pos_ = static_cast<std::streamsize>(newPos);
     }
-    pos_ += static_cast<std::streamsize>(count);
-    OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "success count: %{public}u, pos: %{public}" PRIu64,
-        count, static_cast<uint64_t>(pos_));
+    OBJECT_EDITOR_LOGD(ObjectEditorDomain::DOCUMENT, "success count: %{public}" PRIu64 ", pos: %{public}" PRIu64,
+        static_cast<uint64_t>(count), static_cast<uint64_t>(pos_));
     return count;
 }
 // LCOV_EXCL_STOP

@@ -417,7 +417,7 @@ std::streamsize Stream::ReadBufferUntilNull(std::vector<Byte> &buffer)
     return impl->ReadBufferUntilNull(buffer);
 }
 
-Stream &Stream::Write(const Byte *data, uint32_t len)
+Stream &Stream::Write(const Byte *data, uint64_t len)
 {
     if (impl && data && len > 0) {
         impl->Write(data, len);

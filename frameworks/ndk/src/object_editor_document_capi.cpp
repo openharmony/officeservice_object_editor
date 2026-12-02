@@ -995,7 +995,7 @@ ContentEmbed_ErrorCode OH_ContentEmbed_Stream_Write(ContentEmbed_Stream *stream,
     const auto beforePos = innerStream->Tell();
     {
         HITRACE_METER_FMT(HITRACE_TAG_OHOS, "document::OH_ContentEmbed_Stream_Write");
-        innerStream->Write(data, static_cast<std::streamsize>(length));
+        innerStream->Write(data, static_cast<uint64_t>(length));
     }
     const auto afterPos = innerStream->Tell();
     const size_t written = (afterPos >= beforePos) ? static_cast<size_t>(afterPos - beforePos) : 0U;
