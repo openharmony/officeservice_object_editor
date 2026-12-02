@@ -67,36 +67,44 @@ ErrCode ObjectEditorPackage::GetSnapshot(const std::string &documentId)
 ErrCode ObjectEditorPackage::DoEdit(const std::string &documentId)
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "package");
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (document_ == nullptr) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "document is null");
-        return ERR_INVALID_VALUE;
-    }
-    if (document_->GetLinking()) {
-        OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "handle linking");
-        if (!document_->GetNativeFileUri().has_value()) {
-            OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "document native file uri is null");
+    std::string fileUri;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (document_ == nullptr) {
+            OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "document is null");
             return ERR_INVALID_VALUE;
         }
-        return OpenFile(document_->GetNativeFileUri().value());
+        if (document_->GetLinking()) {
+            OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "handle linking");
+            if (!document_->GetNativeFileUri().has_value()) {
+                OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "document native file uri is null");
+                return ERR_INVALID_VALUE;
+            }
+            fileUri = document_->GetNativeFileUri().value();
+        } else {
+            if (packageData_ == nullptr) {
+                OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "packageData is null");
+                return ERR_INVALID_VALUE;
+            }
+            std::string filepath = packageData_->GetFilePath();
+            watcher_ = std::make_shared<FileWatcher>(filepath,
+                [this](uint32_t mask, const std::string &watchedPath) { OnWatchedFileChanged(mask, watchedPath); });
+            if (watcher_ == nullptr) {
+                OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "watcher is null");
+                return ERR_INVALID_VALUE;
+            }
+            if (!watcher_->Start()) {
+                OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "watcher start failed");
+                watcher_.reset();
+                return ERR_INVALID_VALUE;
+            }
+            fileUri = SystemUtils::GetUriFromPath(filepath);
+        }
     }
-    if (packageData_ == nullptr) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "packageData is null");
-        return ERR_INVALID_VALUE;
-    }
-    std::string filepath = packageData_->GetFilePath();
-    watcher_ = std::make_shared<FileWatcher>(filepath,
-        [this](uint32_t mask, const std::string &watchedPath) { OnWatchedFileChanged(mask, watchedPath); });
-    if (watcher_ == nullptr) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "watcher is null");
-        return ERR_INVALID_VALUE;
-    }
-    if (!watcher_->Start()) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "watcher start failed");
-        watcher_.reset();
-        return ERR_INVALID_VALUE;
-    }
-    return OpenFile(SystemUtils::GetUriFromPath(filepath));
+    // OpenFile issues the StartAbility binder call to AMS: run it outside
+    // mutex_ so the long IPC does not block every other package IPC method
+    // on this instance (same lock-held-IPC family as the watcher callback).
+    return OpenFile(fileUri);
 }
 
 void ObjectEditorPackage::OnWatchedFileChanged(uint32_t mask, const std::string &watchedPath)
