@@ -13,6 +13,7 @@
  * limitations under the License.
  */
 
+#include <cinttypes>
 #include <filesystem>
 #include <fstream>
 
@@ -344,32 +345,43 @@ bool HandleFileError(const std::ifstream &file, const uint32_t &chunkCount,
     return false;
 }
 
+bool PackageData::OpenSourceFile(std::ifstream &file, std::streamsize &totalSize)
+{
+    std::string canonicalPath;
+    if (!SystemUtils::ValidateAndNormalizePath(filepath_, canonicalPath)) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "Failed to validate and normalize path");
+        return false;
+    }
+    file.open(canonicalPath, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "failed to open file");
+        return false;
+    }
+    totalSize = file.tellg();
+    if (totalSize < 0) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "failed to get file size");
+        return false;
+    }
+    file.seekg(0, std::ios::beg);
+    return true;
+}
+
 bool PackageData::WriteDataToStream(Stream *stream)
 {
     if (stream == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "stream is null");
         return false;
     }
-    std::string canonicalPath;
-    if (!SystemUtils::ValidateAndNormalizePath(filepath_, canonicalPath)) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "Failed to validate and normalize path");
+    std::ifstream file;
+    std::streamsize totalSize = 0;
+    if (!OpenSourceFile(file, totalSize)) {
         return false;
     }
-    std::ifstream file(canonicalPath, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "failed to open file");
-        return false;
-    }
-    std::streamsize totalSize = file.tellg();
-    if (totalSize < 0) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "failed to get file size");
-        return false;
-    }
-    file.seekg(0, std::ios::beg);
     std::vector<uint8_t> buffer(CHUNK_SIZE);
     size_t totalWritten = 0;
     uint32_t chunkCount = 0;
-    OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "totalSize: %{public}u", static_cast<uint32_t>(totalSize));
+    OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "totalSize: %{public}" PRIu64,
+        static_cast<uint64_t>(totalSize));
     while (true) {
         file.clear();
         file.read(reinterpret_cast<char*>(buffer.data()), CHUNK_SIZE);
@@ -386,39 +398,30 @@ bool PackageData::WriteDataToStream(Stream *stream)
             }
             chunkCount++;
             OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE,
-                "file read completed successfully, %{public}u bytes read", static_cast<uint32_t>(totalWritten));
+                "file read completed successfully, %{public}" PRIu64 " bytes read",
+                static_cast<uint64_t>(totalWritten));
             break;
         }
         return HandleFileError(file, chunkCount, totalWritten, bytesRead);
     }
     if (totalWritten != static_cast<size_t>(totalSize)) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "write file data not match, %{public}u:%{public}u",
-            static_cast<uint32_t>(totalWritten), static_cast<uint32_t>(totalSize));
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE,
+            "write file data not match, %{public}" PRIu64 ":%{public}" PRIu64,
+            static_cast<uint64_t>(totalWritten), static_cast<uint64_t>(totalSize));
     }
     return true;
 }
 
 bool PackageData::WriteDataToBuffer(std::vector<Byte> &buffer)
 {
-    std::string canonicalPath;
-    if (!SystemUtils::ValidateAndNormalizePath(filepath_, canonicalPath)) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "Failed to validate and normalize path");
+    std::ifstream file;
+    std::streamsize totalSize = 0;
+    if (!OpenSourceFile(file, totalSize)) {
         return false;
     }
-    std::ifstream file(canonicalPath, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "failed to open file");
-        return false;
-    }
-    std::streamsize totalSize = file.tellg();
-    if (totalSize < 0) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "failed to get file size");
-        return false;
-    }
-    file.seekg(0, std::ios::beg);
     size_t originalSize = buffer.size();
-    OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "bufferSize: %{public}u, totalSize: %{public}u",
-        static_cast<uint32_t>(originalSize), static_cast<uint32_t>(totalSize));
+    OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "bufferSize: %{public}zu, totalSize: %{public}" PRIu64,
+        originalSize, static_cast<uint64_t>(totalSize));
     if (totalSize < 0 || static_cast<size_t>(totalSize) > buffer.max_size() - originalSize) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "buffer resize overflow");
         buffer.resize(originalSize);

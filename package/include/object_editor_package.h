@@ -56,10 +56,11 @@ public:
 
 private:
     ErrCode OpenFile(const std::string &fileUri);
+    void OnWatchedFileChanged(uint32_t mask, const std::string &watchedPath);
 
     std::shared_ptr<ObjectEditorDocument> document_ = nullptr;
     sptr<IObjectEditorClientCallback> clientCb_ = nullptr;
-    std::unique_ptr<PackageData> packageData_ = nullptr;
+    std::shared_ptr<PackageData> packageData_ = nullptr;
     std::shared_ptr<FileWatcher> watcher_ = nullptr;
     std::atomic<bool> isEditing_ { false };
     std::mutex mutex_;

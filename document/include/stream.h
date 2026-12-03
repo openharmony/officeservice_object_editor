@@ -85,7 +85,7 @@ public:
 
     std::streamsize ReadBufferUntilNull(std::vector<Byte> &buffer);
 
-    uint32_t Write(const Byte *data, uint32_t maxlen);
+    uint64_t Write(const Byte *data, uint64_t maxlen);
 
 private:
     void Init();
@@ -95,10 +95,15 @@ private:
     bool PrepareRead(size_t pos, Byte *buffer, std::streamsize maxlen, size_t &allowed, size_t &entrySizeT);
     std::streamsize ReadSmallBlocks(size_t pos, Byte *buffer, size_t allowed);
     std::streamsize ReadBigBlocks(size_t pos, Byte *buffer, size_t allowed, StreamPos entrySize);
-    bool PrepareWrite(const Byte *data, uint32_t &maxlen);
-    bool EnsureWriteCapacity(uint32_t &targetLen);
-    uint32_t WriteMiniBlocks(const Byte *data, uint32_t targetLen, uint64_t smallBlockSize, uint64_t bigBlockSize);
-    uint32_t WriteBigBlocks(const Byte *data, uint32_t targetLen, uint64_t bigBlockSize);
+    bool PrepareWrite(const Byte *data, uint64_t &maxlen);
+    bool EnsureWriteCapacity(uint64_t &targetLen);
+    uint64_t WriteMiniBlocks(const Byte *data, uint64_t targetLen, uint64_t smallBlockSize, uint64_t bigBlockSize);
+    uint64_t WriteBigBlocks(const Byte *data, uint64_t targetLen, uint64_t bigBlockSize);
+    // Pure helper invoked with the caller's streamMutex_/ioMutex_ section held:
+    // resolves the physical offset of blocks_[index] plus the in-block offset.
+    // Sets BAD_FLAG and returns false on mini-FAT table or overflow inconsistency.
+    bool ResolveMiniPhysicalOffset(size_t index, uint64_t offset, uint64_t smallBlockSize, uint64_t bigBlockSize,
+        const std::vector<uint32_t> &sbrootEntry, uint64_t &physicalOffset);
 
     StorageIO *io_ = nullptr;
     DirEntry *entry_ = nullptr;

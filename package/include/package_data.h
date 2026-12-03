@@ -39,6 +39,7 @@ private:
     bool WriteFileToSandbox(Stream *stream, StreamPos &offset, const std::string &tmpFilePath);
     bool WriteDataToStream(Stream *stream);
     bool WriteDataToBuffer(std::vector<Byte> &buffer);
+    bool OpenSourceFile(std::ifstream &file, std::streamsize &totalSize);
     uint32_t fileSize_ = 0;
     std::string filename_;
     std::string filepath_;

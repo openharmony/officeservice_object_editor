@@ -67,57 +67,83 @@ ErrCode ObjectEditorPackage::GetSnapshot(const std::string &documentId)
 ErrCode ObjectEditorPackage::DoEdit(const std::string &documentId)
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "package");
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (document_ == nullptr) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "document is null");
-        return ERR_INVALID_VALUE;
-    }
-    if (document_->GetLinking()) {
-        OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "handle linking");
-        if (!document_->GetNativeFileUri().has_value()) {
-            OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "document native file uri is null");
+    std::string fileUri;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (document_ == nullptr) {
+            OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "document is null");
             return ERR_INVALID_VALUE;
         }
-        return OpenFile(document_->GetNativeFileUri().value());
-    }
-    if (packageData_ == nullptr) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "packageData is null");
-        return ERR_INVALID_VALUE;
-    }
-    std::string filepath = packageData_->GetFilePath();
-    watcher_ = std::make_shared<FileWatcher>(filepath,
-        [this](uint32_t mask, const std::string &watchedPath) {
-            OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "file mask:%{public}d, path:%{private}s",
-                mask, watchedPath.c_str());
-            std::lock_guard<std::mutex> cbLock(mutex_);
+        if (document_->GetLinking()) {
+            OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "handle linking");
+            if (!document_->GetNativeFileUri().has_value()) {
+                OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "document native file uri is null");
+                return ERR_INVALID_VALUE;
+            }
+            fileUri = document_->GetNativeFileUri().value();
+        } else {
             if (packageData_ == nullptr) {
-                OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "lambda packageData is null");
-                return;
+                OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "packageData is null");
+                return ERR_INVALID_VALUE;
             }
-            packageData_->SaveData();
-            if (clientCb_ != nullptr && document_ != nullptr) {
-                auto newDocument = ObjectEditorDocument::LoadFromFile(document_->GetTmpFilePath());
-                if (newDocument == nullptr) {
-                    OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "load document failed");
-                    return;
-                }
-                newDocument->SetDocumentId(document_->GetDocumentId());
-                if (document_->GetTmpFileUri().has_value()) {
-                    newDocument->SetTmpFileUri(document_->GetTmpFileUri().value());
-                }
-                clientCb_->OnUpdate(newDocument);
+            std::string filepath = packageData_->GetFilePath();
+            watcher_ = std::make_shared<FileWatcher>(filepath,
+                [this](uint32_t mask, const std::string &watchedPath) { OnWatchedFileChanged(mask, watchedPath); });
+            if (watcher_ == nullptr) {
+                OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "watcher is null");
+                return ERR_INVALID_VALUE;
             }
-        });
-    if (watcher_ == nullptr) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "watcher is null");
-        return ERR_INVALID_VALUE;
+            if (!watcher_->Start()) {
+                OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "watcher start failed");
+                watcher_.reset();
+                return ERR_INVALID_VALUE;
+            }
+            fileUri = SystemUtils::GetUriFromPath(filepath);
+        }
     }
-    if (!watcher_->Start()) {
-        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "watcher start failed");
-        watcher_.reset();
-        return ERR_INVALID_VALUE;
+    // OpenFile issues the StartAbility binder call: run it outside
+    // mutex_ so the long IPC does not block every other package IPC method
+    // on this instance (same lock-held-IPC family as the watcher callback).
+    return OpenFile(fileUri);
+}
+
+void ObjectEditorPackage::OnWatchedFileChanged(uint32_t mask, const std::string &watchedPath)
+{
+    OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "file mask:%{public}d, path:%{private}s",
+        mask, watchedPath.c_str());
+    // Snapshot under mutex_ only (constitution 4): SaveData/LoadFromFile are
+    // long file and stream operations, and OnUpdate is a synchronous binder
+    // callback -- all must run outside the lock, otherwise every package IPC
+    // method blocks on the IO and a client re-entering Close from OnUpdate
+    // deadlocks on this non-recursive mutex_. Close and the destructor join
+    // this watcher thread before destroying members, and the strong-reference
+    // copies keep the snapshot targets alive for the whole lock-free section.
+    std::shared_ptr<PackageData> packageData;
+    std::shared_ptr<ObjectEditorDocument> document;
+    sptr<IObjectEditorClientCallback> clientCb;
+    {
+        std::lock_guard<std::mutex> cbLock(mutex_);
+        packageData = packageData_;
+        document = document_;
+        clientCb = clientCb_;
     }
-    return OpenFile(SystemUtils::GetUriFromPath(filepath));
+    if (packageData == nullptr) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::PACKAGE, "lambda packageData is null");
+        return;
+    }
+    packageData->SaveData();
+    if (clientCb != nullptr && document != nullptr) {
+        auto newDocument = ObjectEditorDocument::LoadFromFile(document->GetTmpFilePath());
+        if (newDocument == nullptr) {
+            OBJECT_EDITOR_LOGI(ObjectEditorDomain::PACKAGE, "load document failed");
+            return;
+        }
+        newDocument->SetDocumentId(document->GetDocumentId());
+        if (document->GetTmpFileUri().has_value()) {
+            newDocument->SetTmpFileUri(document->GetTmpFileUri().value());
+        }
+        clientCb->OnUpdate(newDocument);
+    }
 }
 
 ErrCode ObjectEditorPackage::GetEditStatus(const std::string &documentId, bool *isEditing, bool *isModified)

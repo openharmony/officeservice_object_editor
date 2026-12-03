@@ -328,6 +328,11 @@ void ObjectEditorManagerSystemAbility::TimerThreadStopSA()
             shouldUnload = !waitResult && connectionMap_.empty();
         }
         if (shouldUnload) {
+            // Release the cv mutex before the samgr binder call: holding it
+            // across UnloadSystemAbility would block ResetStopSATimer's
+            // predicate store (and, through mutexCallback_, pile up every
+            // IPC command entering CallbackEnter) for the whole call.
+            lock.unlock();
             auto sam = SystemAbilityManagerClient::GetInstance().GetSystemAbilityManager();
             if (sam == nullptr) {
                 OBJECT_EDITOR_LOGE(ObjectEditorDomain::SA, "get system ability manager failed");
@@ -406,6 +411,13 @@ void ObjectEditorManagerSystemAbility::ResetStopSATimer()
     if (timerRunning_.compare_exchange_strong(expected, true)) {
         std::thread([this]() { TimerThreadStopSA(); }).detach();
     } else {
+        // Pair the predicate store with cvTimer_'s own mutex: without it
+        // the store can land between the timer thread's predicate check
+        // and its blocking, the lost notify leaves the 600s countdown
+        // un-restarted, and the SA unloads right after fresh.
+        // mutexCallback_ -> mutexTimer_ is one-way: mutexCallback_'s only
+        // taker is this function.
+        std::unique_lock<std::mutex> lockTimer(mutexTimer_);
         timerNotify_.store(true);
         cvTimer_.notify_one();
     }
