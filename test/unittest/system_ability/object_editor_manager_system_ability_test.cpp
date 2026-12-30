@@ -171,11 +171,10 @@ void ObjectEditorManagerSystemAbilityTest::SetUp()
 
 void ObjectEditorManagerSystemAbilityTest::TearDown()
 {
-    // Signal the detached timer thread (started by ResetStopSATimer via CallbackEnter)
-    // to exit before destroying the SA object, preventing UAF CFI crash at process exit.
-    sa_->timerNotify_.store(true);
-    sa_->cvTimer_.notify_one();
-    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // 200: wait time
+    // The destructor asks the idle-exit timer thread to exit (stop flag +
+    // paired notify under mutexTimer_) and joins it — the constitution 5
+    // fix removed the detach, so no manual signaling dance or settle sleep
+    // is needed before destroying the SA object.
     sa_ = nullptr;
 }
 
@@ -895,6 +894,108 @@ HWTEST_F(ObjectEditorManagerSystemAbilityTest, StopObjectEditorExtension_002, Te
     bool isPackageExtension = false;
     ErrCode ret = sa_->StopObjectEditorExtension(documentId, remoteObject, isPackageExtension);
     EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_INVALID_PARAMETER);
+}
+
+/**
+ * @tc.name: CheckStopExtensionCaller_001
+ * @tc.desc: Test CheckStopExtensionCaller accepts a live connection owned by the caller bundle
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorManagerSystemAbilityTest, CheckStopExtensionCaller_001, TestSize.Level1)
+{
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
+    sptr<IRemoteObject> remote = sptr<MockIRemoteObject>::MakeSptr();
+    auto connection = sptr<ObjectEditorConnection>::MakeSptr();
+    connection->clientBundleName_ = "test_client";
+    ObjectEditorManagerSystemAbility::connectionMap_[remote] = connection;
+    ErrCode ret = sa_->CheckStopExtensionCaller(remote, "test_client");
+    EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_OK);
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
+}
+
+/**
+ * @tc.name: CheckStopExtensionCaller_002
+ * @tc.desc: Test CheckStopExtensionCaller rejects a connection owned by another client bundle
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorManagerSystemAbilityTest, CheckStopExtensionCaller_002, TestSize.Level1)
+{
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
+    sptr<IRemoteObject> remote = sptr<MockIRemoteObject>::MakeSptr();
+    auto connection = sptr<ObjectEditorConnection>::MakeSptr();
+    connection->clientBundleName_ = "other_client";
+    ObjectEditorManagerSystemAbility::connectionMap_[remote] = connection;
+    ErrCode ret = sa_->CheckStopExtensionCaller(remote, "test_client");
+    EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_INVALID_PARAMETER);
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
+}
+
+/**
+ * @tc.name: CheckStopExtensionCaller_003
+ * @tc.desc: Test CheckStopExtensionCaller rejects a map entry with a null connection
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorManagerSystemAbilityTest, CheckStopExtensionCaller_003, TestSize.Level1)
+{
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
+    sptr<IRemoteObject> remote = sptr<MockIRemoteObject>::MakeSptr();
+    ObjectEditorManagerSystemAbility::connectionMap_[remote] = nullptr;
+    ErrCode ret = sa_->CheckStopExtensionCaller(remote, "test_client");
+    EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_INVALID_PARAMETER);
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
+}
+
+/**
+ * @tc.name: CheckStopExtensionCaller_004
+ * @tc.desc: Test CheckStopExtensionCaller rejects a remote object the SA never connected
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorManagerSystemAbilityTest, CheckStopExtensionCaller_004, TestSize.Level1)
+{
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
+    sptr<IRemoteObject> remote = sptr<MockIRemoteObject>::MakeSptr();
+    ErrCode ret = sa_->CheckStopExtensionCaller(remote, "test_client");
+    EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_INVALID_PARAMETER);
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
+}
+
+/**
+ * @tc.name: StopObjectEditorExtension_006
+ * @tc.desc: Test StopObjectEditorExtension (3-param) rejects a remote object that is not a live
+ *           SA-connected extension, before any Close IPC is sent to it under the SA identity
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorManagerSystemAbilityTest, StopObjectEditorExtension_006, TestSize.Level1)
+{
+    Stub stub;
+    stub.set(ADDR(&Security::AccessToken::AccessTokenKit::GetHapTokenInfo), MockGetHapTokenInfoForConnect);
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
+    sptr<IRemoteObject> remoteObject = sptr<MockIRemoteObject>::MakeSptr();
+    bool isPackageExtension = false;
+    ErrCode ret = sa_->StopObjectEditorExtension("test_doc_id", remoteObject, isPackageExtension);
+    EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_INVALID_PARAMETER);
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
+}
+
+/**
+ * @tc.name: StopObjectEditorExtension_007
+ * @tc.desc: Test StopObjectEditorExtension (3-param) rejects a live connection owned by another
+ *           client bundle (cross-client session tampering)
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorManagerSystemAbilityTest, StopObjectEditorExtension_007, TestSize.Level1)
+{
+    Stub stub;
+    stub.set(ADDR(&Security::AccessToken::AccessTokenKit::GetHapTokenInfo), MockGetHapTokenInfoForConnect);
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
+    sptr<IRemoteObject> remote = sptr<MockIRemoteObject>::MakeSptr();
+    auto connection = sptr<ObjectEditorConnection>::MakeSptr();
+    connection->clientBundleName_ = "other_client";
+    ObjectEditorManagerSystemAbility::connectionMap_[remote] = connection;
+    bool isPackageExtension = false;
+    ErrCode ret = sa_->StopObjectEditorExtension("test_doc_id", remote, isPackageExtension);
+    EXPECT_EQ(ret, ObjectEditorManagerErrCode::SA_INVALID_PARAMETER);
+    ObjectEditorManagerSystemAbility::connectionMap_.clear();
 }
 
 /**
@@ -2693,6 +2794,43 @@ HWTEST_F(ObjectEditorManagerSystemAbilityTest, ResetStopSATimer_001, TestSize.Le
     sa_->timerNotify_.store(true);
     sa_->cvTimer_.notify_one();
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
+}
+
+/**
+ * @tc.name: TimerThreadJoin_001
+ * @tc.desc: Test ResetStopSATimer starts a joinable thread and OnStop stops and joins it
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorManagerSystemAbilityTest, TimerThreadJoin_001, TestSize.Level1)
+{
+    sa_->timerRunning_.store(false);
+    sa_->timerNotify_.store(false);
+    sa_->ResetStopSATimer();
+    EXPECT_TRUE(sa_->timerRunning_.load());
+    // Constitution 5 fix: the idle-exit thread is joinable, not detached.
+    EXPECT_TRUE(sa_->timerThread_.joinable());
+    sa_->OnStop();
+    // OnStop asked the loop to exit via timerStopFlag_ and joined the handle.
+    EXPECT_FALSE(sa_->timerThread_.joinable());
+    EXPECT_TRUE(sa_->timerStopFlag_.load());
+}
+
+/**
+ * @tc.name: TimerThreadJoin_002
+ * @tc.desc: Test the SA destructor joins a still-running timer thread (no detach UAF window)
+ * @tc.type: FUNC
+ */
+HWTEST_F(ObjectEditorManagerSystemAbilityTest, TimerThreadJoin_002, TestSize.Level1)
+{
+    sa_->timerRunning_.store(false);
+    sa_->timerNotify_.store(false);
+    sa_->ResetStopSATimer();
+    EXPECT_TRUE(sa_->timerThread_.joinable());
+    sa_ = nullptr; // destructor: stop flag + notify + join, no UAF window
+    EXPECT_EQ(sa_, nullptr);
+    // Re-create a fresh instance so TearDown's cleanup stays uniform.
+    sa_ = sptr<ObjectEditorManagerSystemAbility>::MakeSptr();
+    EXPECT_NE(sa_, nullptr);
 }
 
 /**

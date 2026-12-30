@@ -35,6 +35,7 @@
 | 三条 IPC 通道（Manager 9 命令 / Extension 7 命令 / Callback 4 命令） | `interfaces/innerkits/include/iobject_editor_manager.h` → `object_editor_manager_stub.cpp`（手写分发表） |
 | 会话建立全流程（StartWork → SA 路由 → AMS 拉起 → Initial） | `client/src/object_editor_client.cpp` → `system_ability/src/object_editor_manager_system_ability.cpp` |
 | StartUIAbility 校验（extensionToken/clientPid/存活连接匹配） | `object_editor_manager_system_ability.cpp`（StartUIAbility）→ `object_editor_connection.cpp`（`clientPid_`，DoConnect 记录） |
+| Stop 命令所有权校验（remote object 命中连接池 + 属主匹配） | `object_editor_manager_system_ability.cpp`（StopObjectEditorExtension 3 参 → CheckStopExtensionCaller） |
 | 格式选择策略（默认应用/最新注册/diversion/通用包） | `GetObjectEditorFormat` + `HandleDefaultAppFormatPolicy`（`object_editor_manager_system_ability.cpp`） |
 | 注册数据入库与 BMS 事件 | `database/src/object_editor_manager_database.cpp` → `object_editor_manager_utils.cpp`（`content_embed_config` 解析） |
 | CFB 复合文档读写 | `document/src/storage.cpp`（`StorageIO::Load/Flush`）→ `dirtree.cpp` → `stream.cpp` |
@@ -77,7 +78,7 @@
 2. **IPC 命令只追加**: 新命令追加到 `IPC_CODE_END` 前，禁止重排/删除既有枚举。
 3. **接口令牌与命令校验前置**: proxy 一律 `WriteInterfaceToken`+`TF_SYNC`；stub 先校验 descriptor 与 code 范围再解 parcel；Extension 侧新命令必须校验 `GetCallingUid()==OESA_UID(7061)` 或 `callerTokenId`。
 4. **回调锁外执行**: `callbackMutex_` 锁内只取指针/查表/置 `DispatchFlagGuard`；用户 C 回调锁外执行；回调内禁止调用会获取该锁的 API。
-5. **禁止 detach 线程**: 新增长生命周期线程必须可 join；`TimerThreadStopSA` 的 detach+捕获 this 是已知缺陷，禁止复制。
+5. **禁止 detach 线程**: 新增长生命周期线程必须可 join。
 6. **销毁顺序**: 持客户端指针的 death recipient 先 `RemoveDeathRecipient` 再销毁对象；`PrepareForDestroy` 分发中拒绝销毁的语义必须保留。
 7. **OEID 字段语义**: OEID = 根目录项 CLSID（`DirTree` index 0），与 `Storage::Clsid()`（文件头 CLSID）不同字段，禁止混用；GUID 序列化按前 3 组小端反转。
 8. **Flush 事务写序**: 目录树 → MiniFAT → FAT → DIFAT → Header 最后；失败仅回滚内存，序列中禁止插入落盘步骤；`RebuildAndFlush` 的验证步骤不可省略。
@@ -105,7 +106,7 @@
 30. **object 级回调全字段锁覆盖**: 宪法 30 的纪律覆盖全部五个回调字段；`GetExtensionEditStatus` 的 map 级快照必须同时携带 `shared_ptr` 与函数指针；新增字段/读取点必须同构处理，新 Register 的公开头文件同步声明线程安全契约。
 31. **Connection 定时器线程事务原子性**: `timerRunning_` CAS → join → `timerThread_` move 赋值整段（含析构 join）必须持 `mutexTimerRunning_`；锁内 notify 必须配 `cvTimer_` 自身的 `mutexTimer_`；锁序单向 `extensionProxyMutex_ → mutexTimerRunning_ → mutexTimer_`。
 32. **Package watcher 回调锁外纪律**: `OnWatchedFileChanged` 在 `mutex_` 内只做 `packageData_`/`document_`/`clientCb_` 快照，`SaveData`/`LoadFromFile`/`OnUpdate` 必须锁外；`DoEdit` 的 `OpenFile` 同样锁外（锁内快照 `fileUri`）；`packageData_` 为 `shared_ptr`；Close/析构保持"锁内置空 `watcher_` → 锁外 `Stop()` join → 再销毁成员"顺序。
-33. **SA 空闲退出定时器纪律**: `ResetStopSATimer` 的 notify 分支必须在 `mutexTimer_` 临界区内 store predicate + notify；锁序 `mutexCallback_ → mutexTimer_` 单向；`TimerThreadStopSA` 调 `UnloadSystemAbility` 前必须先释放 `mutexTimer_`。
+33. **SA 空闲退出定时器纪律**: `ResetStopSATimer` 的 notify 分支必须在 `mutexTimer_` 临界区内 store predicate + notify；锁序 `mutexCallback_ → mutexTimerRunning_ → mutexTimer_` 单向；`TimerThreadStopSA` 调 `UnloadSystemAbility` 前必须先释放 `mutexTimer_`。
 
 ## Git 提交规则
 
