@@ -164,6 +164,15 @@ private:
     // to CheckStartUIAbilityCaller, Want sanitization to SanitizeForwardedWant,
     // and LaunchUIAbility forwards the prepared Want to the (embedded dedicated
     // entry point vs standalone plain StartAbility).
+    // StopObjectEditorExtension (3-param) split: the remote object comes from
+    // the client's parcel, so before any IPC is sent to it under the SA's
+    // identity it must be validated as a live connection this SA connected
+    // for the calling client (connectionMap_ lookup + recorded owner match,
+    // pure field reads under the leaf map mutex — same shape as
+    // CheckStartUIAbilityCaller, constitution 20). Rejects stale handles,
+    // disconnected extensions and cross-client session tampering.
+    ErrCode CheckStopExtensionCaller(const sptr<IRemoteObject> &oeExtensionRemoteObject,
+        const std::string &callerBundleName);
     ErrCode CheckStartUIAbilityCaller(sptr<IRemoteObject> extensionToken,
         const std::string &callerBundleName, int32_t clientPid);
     void SanitizeForwardedWant(const std::unique_ptr<AAFwk::Want> &want);
@@ -174,7 +183,10 @@ private:
     std::shared_mutex diversionMapMutex_;
     std::map<std::string, ContentEmbed_Diversion> diversionMap_;
 
-    void TimerThreadStopSA();
+    // Static: the idle-exit loop only touches static state (constitution 5 —
+    // no member access means no dangling this once the thread outlives the
+    // object's destruction window), so the thread entry needs no capture.
+    static void TimerThreadStopSA();
     void ResetStopSATimer();
     static void TimerThreadCleanExtensionStopReason();
     std::mutex mutexCallback_;
@@ -182,6 +194,17 @@ private:
     static std::condition_variable cvTimer_;
     static std::atomic<bool> timerRunning_;
     static std::atomic<bool> timerNotify_;
+    // Joinable idle-exit thread (constitution 5 fix, replaces the historical
+    // detach): mutexTimerRunning_ makes "CAS claim -> join previous thread ->
+    // move assignment of timerThread_" one transaction, the same shape as the
+    // per-connection timer (constitution 31), so OnStop/destructor joins can
+    // never interleave with a concurrent reset's join/move (double join ->
+    // std::terminate). timerStopFlag_ is the loop's exit request set by the
+    // joining side before the paired notify; the thread takes no lock on its
+    // exit path.
+    static std::mutex mutexTimerRunning_;
+    static std::thread timerThread_;
+    static std::atomic<bool> timerStopFlag_;
     static std::string permissionClient_;
     static std::mutex extensionStopCleanMutex_;
     static std::condition_variable cvExtensionStopClean_;

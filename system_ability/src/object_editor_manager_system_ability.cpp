@@ -78,7 +78,10 @@ const bool REGISTER_RESULT =
     SystemAbility::MakeAndRegisterAbility(&ObjectEditorManagerSystemAbility::GetInstance());
 std::atomic<bool> ObjectEditorManagerSystemAbility::timerRunning_{false};
 std::atomic<bool> ObjectEditorManagerSystemAbility::timerNotify_{false};
+std::atomic<bool> ObjectEditorManagerSystemAbility::timerStopFlag_{false};
 std::mutex ObjectEditorManagerSystemAbility::mutexTimer_;
+std::mutex ObjectEditorManagerSystemAbility::mutexTimerRunning_;
+std::thread ObjectEditorManagerSystemAbility::timerThread_;
 std::condition_variable ObjectEditorManagerSystemAbility::cvTimer_;
 std::mutex ObjectEditorManagerSystemAbility::connectionMapMutex_;
 std::map<sptr<IRemoteObject>, sptr<ObjectEditorConnection>> ObjectEditorManagerSystemAbility::connectionMap_;
@@ -174,6 +177,23 @@ ObjectEditorManagerSystemAbility::ObjectEditorManagerSystemAbility()
 ObjectEditorManagerSystemAbility::~ObjectEditorManagerSystemAbility()
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::SA, "deconstructor");
+    // Ask the idle-exit timer thread to exit and join it:
+    // the thread is joinable now, so the object must not be destroyed while
+    // it runs — a destroyed-but-running std::thread terminates the process.
+    // Same transaction mutex as ResetStopSATimer so the join cannot
+    // interleave with a concurrent reset's join/move on timerThread_.
+    {
+        std::lock_guard<std::mutex> runningLock(mutexTimerRunning_);
+        if (timerThread_.joinable()) {
+            timerStopFlag_.store(true);
+            {
+                std::unique_lock<std::mutex> lock(mutexTimer_);
+                timerNotify_.store(true);
+                cvTimer_.notify_one();
+            }
+            timerThread_.join();
+        }
+    }
     extensionStopCleanExit_.store(true);
     extensionStopCleanNotify_.store(true);
     cvExtensionStopClean_.notify_one();
@@ -236,6 +256,24 @@ void ObjectEditorManagerSystemAbility::OnStop()
 {
     OBJECT_EDITOR_LOGI(ObjectEditorDomain::SA, "in");
     ResetScreenChangedCommonEventSubscriber();
+    // Join the idle-exit timer thread: samgr runs the stop asynchronously from
+    // the UnloadSystemAbility trigger (the RPC only posts a delayed unload
+    // event; the SA-side stop arrives later on a scheduler handler thread),
+    // so even a self-initiated unload finds the thread already finished or
+    // on its final exit store. Joined under mutexTimerRunning_ so the join
+    // cannot interleave with a concurrent ResetStopSATimer join/move.
+    {
+        std::lock_guard<std::mutex> runningLock(mutexTimerRunning_);
+        if (timerThread_.joinable()) {
+            timerStopFlag_.store(true);
+            {
+                std::unique_lock<std::mutex> lock(mutexTimer_);
+                timerNotify_.store(true);
+                cvTimer_.notify_one();
+            }
+            timerThread_.join();
+        }
+    }
     extensionStopCleanExit_.store(true);
     extensionStopCleanNotify_.store(true);
     cvExtensionStopClean_.notify_one();
@@ -331,10 +369,10 @@ void ObjectEditorManagerSystemAbility::ReadDiversionsJsonFile()
 
 void ObjectEditorManagerSystemAbility::TimerThreadStopSA()
 {
-    while (true) {
+    while (!timerStopFlag_.load()) {
         std::unique_lock<std::mutex> lock(mutexTimer_);
         auto waitResult = cvTimer_.wait_for(lock, std::chrono::seconds(SA_EXIT_TIME_S),
-            [this]() { return timerNotify_.load(); });
+            []() { return timerNotify_.load() || timerStopFlag_.load(); });
         bool shouldUnload = false;
         {
             std::unique_lock<std::mutex> lockExtension(connectionMapMutex_);
@@ -420,9 +458,29 @@ bool ObjectEditorManagerSystemAbility::CheckCallingPermission(uint32_t code)
 void ObjectEditorManagerSystemAbility::ResetStopSATimer()
 {
     std::unique_lock<std::mutex> lock(mutexCallback_);
+    // The CAS claim -> join of the previous timer thread -> move assignment
+    // of timerThread_ is one transaction under mutexTimerRunning_ (the same
+    // shape as the per-connection timer, constitution 31): a concurrent
+    // OnStop/destructor join must not observe the intermediate state, or two
+    // joiners race the same std::thread object (double join ->
+    // std::terminate). The joined thread takes no lock on its exit path.
+    // Lock order stays one-way mutexCallback_ -> mutexTimerRunning_ ->
+    // mutexTimer_ (constitution 33 family).
+    std::lock_guard<std::mutex> runningLock(mutexTimerRunning_);
     bool expected = false;
     if (timerRunning_.compare_exchange_strong(expected, true)) {
-        std::thread([this]() { TimerThreadStopSA(); }).detach();
+        // timerRunning_ false means the previous thread has run its final
+        // store and is (at worst) on its last exit instruction: joining here
+        // frees the handle before the move assignment — assigning over a
+        // joinable std::thread would terminate. Rearm the stop flag for the
+        // fresh thread (OnStop/destructor left it set).
+        if (timerThread_.joinable()) {
+            timerThread_.join();
+        }
+        timerStopFlag_.store(false);
+        // Static entry, no this capture: the SA object's destruction window
+        // cannot dangle the thread (constitution 5).
+        timerThread_ = std::thread([]() { TimerThreadStopSA(); });
     } else {
         // Pair the predicate store with cvTimer_'s own mutex: without it
         // the store can land between the timer thread's predicate check
@@ -617,8 +675,7 @@ ObjectEditorManagerErrCode ObjectEditorManagerSystemAbility::HandleDefaultAppFor
 ObjectEditorManagerErrCode ObjectEditorManagerSystemAbility::GetDefaultAppBundleNameByFileExt(
     const std::string &fileExt, std::string &bundleName)
 {
-    OBJECT_EDITOR_LOGI(ObjectEditorDomain::SA, "fileExt:%{private}s bundleName:%{public}s",
-        fileExt.c_str(), bundleName.c_str());
+    OBJECT_EDITOR_LOGI(ObjectEditorDomain::SA, "fileExt:%{private}s", fileExt.c_str());
     sptr<AppExecFwk::IDefaultApp> defaultAppProxy = AppExecFwk::CommonFunc::GetDefaultAppProxy();
     if (defaultAppProxy == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::SA, "get default app proxy failed");
@@ -691,6 +748,20 @@ ErrCode ObjectEditorManagerSystemAbility::StopObjectEditorExtension(
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::SA, "invalid parameter");
         return ObjectEditorManagerErrCode::SA_INVALID_PARAMETER;
     }
+    // The remote object comes from the client's parcel: without ownership
+    // validation the SA (system identity, the OESA uid the extension-side
+    // Close check trusts) would deliver a Close command to any binder handle
+    // a caller can obtain — including another client's live session. Gate it
+    // the same way StartUIAbility gates its forwarding.
+    std::string callerBundleName = GetCallerBundleName();
+    if (callerBundleName.empty()) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::SA, "caller bundle name is empty");
+        return ObjectEditorManagerErrCode::SA_INVALID_PARAMETER;
+    }
+    ErrCode checkErr = CheckStopExtensionCaller(oeExtensionRemoteObject, callerBundleName);
+    if (checkErr != ObjectEditorManagerErrCode::SA_OK) {
+        return checkErr;
+    }
     auto objectEditorExtensionProxy = iface_cast<ObjectEditorExtensionProxy>(oeExtensionRemoteObject);
     if (objectEditorExtensionProxy == nullptr) {
         OBJECT_EDITOR_LOGE(ObjectEditorDomain::SA, "object editor extension proxy is null");
@@ -706,6 +777,31 @@ ErrCode ObjectEditorManagerSystemAbility::StopObjectEditorExtension(
         return ObjectEditorManagerErrCode::SA_OK;
     }
     return StopObjectEditorExtension(oeExtensionRemoteObject);
+}
+
+ErrCode ObjectEditorManagerSystemAbility::CheckStopExtensionCaller(
+    const sptr<IRemoteObject> &oeExtensionRemoteObject, const std::string &callerBundleName)
+{
+    // The handle must resolve to a live connection this SA itself connected,
+    // and that connection must be owned by the calling client —
+    // CheckConnectionLimit only reuses a connection for the same client
+    // bundle, so a mismatch here means a foreign or forged handle. Pure
+    // field reads under the leaf map mutex, same shape as
+    // CheckStartUIAbilityCaller (constitution 20).
+    std::lock_guard<std::mutex> lock(connectionMapMutex_);
+    auto it = connectionMap_.find(oeExtensionRemoteObject);
+    if (it == connectionMap_.end() || it->second == nullptr) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::SA,
+            "stop rejected: remote object is not a live SA-connected extension");
+        return ObjectEditorManagerErrCode::SA_INVALID_PARAMETER;
+    }
+    if (it->second->GetClientBundleName() != callerBundleName) {
+        OBJECT_EDITOR_LOGE(ObjectEditorDomain::SA,
+            "stop rejected: connection owner %{private}s is not caller %{private}s",
+            it->second->GetClientBundleName().c_str(), callerBundleName.c_str());
+        return ObjectEditorManagerErrCode::SA_INVALID_PARAMETER;
+    }
+    return ObjectEditorManagerErrCode::SA_OK;
 }
 
 ErrCode ObjectEditorManagerSystemAbility::StopObjectEditorExtension(
@@ -967,7 +1063,7 @@ bool ObjectEditorManagerSystemAbility::CheckClientFileValid(const ObjectEditorDo
         }
     }
     auto tokenId = IPCSkeleton::GetCallingTokenID();
-    OBJECT_EDITOR_LOGI(ObjectEditorDomain::SA, "tokenId = %{private}d", tokenId);
+    OBJECT_EDITOR_LOGI(ObjectEditorDomain::SA, "tokenId = %{private}u", tokenId);
     auto readAndWritePermission = Want::FLAG_AUTH_READ_URI_PERMISSION |
         Want::FLAG_AUTH_WRITE_URI_PERMISSION;
     std::vector<bool> uriVecHasPermission = UriPermissionManagerClient::GetInstance()
